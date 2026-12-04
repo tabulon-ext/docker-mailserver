@@ -20,8 +20,11 @@ function teardown() { _default_teardown ; }
   # Should be using the default `--hostname mail.example.test`
   local CUSTOM_SETUP_ARGUMENTS=(
     --env ENABLE_AMAVIS=1
+    --env ENABLE_OPENDKIM=1
+    --env ENABLE_OPENDMARC=1
+    --env ENABLE_POLICYD_SPF=1
     --env ENABLE_SRS=1
-    --env PERMIT_DOCKER='container'
+    --env DMS_TRUSTED_NETWORKS='host'
     --ulimit "nofile=$(ulimit -Sn):$(ulimit -Hn)"
   )
   _init_with_defaults
@@ -42,8 +45,11 @@ function teardown() { _default_teardown ; }
   local CUSTOM_SETUP_ARGUMENTS=(
     --hostname 'bare-domain.test'
     --env ENABLE_AMAVIS=1
+    --env ENABLE_OPENDKIM=1
+    --env ENABLE_OPENDMARC=1
+    --env ENABLE_POLICYD_SPF=1
     --env ENABLE_SRS=1
-    --env PERMIT_DOCKER='container'
+    --env DMS_TRUSTED_NETWORKS='host'
     --ulimit "nofile=$(ulimit -Sn):$(ulimit -Hn)"
   )
   _init_with_defaults
@@ -66,8 +72,11 @@ function teardown() { _default_teardown ; }
     --hostname 'original.example.test'
     --env OVERRIDE_HOSTNAME='mail.override.test'
     --env ENABLE_AMAVIS=1
+    --env ENABLE_OPENDKIM=1
+    --env ENABLE_OPENDMARC=1
+    --env ENABLE_POLICYD_SPF=1
     --env ENABLE_SRS=1
-    --env PERMIT_DOCKER='container'
+    --env DMS_TRUSTED_NETWORKS='host'
     --ulimit "nofile=$(ulimit -Sn):$(ulimit -Hn)"
   )
   _init_with_defaults
@@ -93,8 +102,11 @@ function teardown() { _default_teardown ; }
     --hostname 'mail'
     --domainname 'example.test'
     --env ENABLE_AMAVIS=1
+    --env ENABLE_OPENDKIM=1
+    --env ENABLE_OPENDMARC=1
+    --env ENABLE_POLICYD_SPF=1
     --env ENABLE_SRS=1
-    --env PERMIT_DOCKER='container'
+    --env DMS_TRUSTED_NETWORKS='host'
     --ulimit "nofile=$(ulimit -Sn):$(ulimit -Hn)"
   )
   _init_with_defaults
@@ -120,7 +132,7 @@ function teardown() { _default_teardown ; }
     --domainname 'example.test'
     --env ENABLE_SRS=1
     --env SRS_DOMAINNAME='srs.example.test'
-    --env PERMIT_DOCKER='container'
+    --env DMS_TRUSTED_NETWORKS='host'
     --ulimit "nofile=$(ulimit -Sn):$(ulimit -Hn)"
   )
   _init_with_defaults
@@ -162,7 +174,7 @@ function _should_be_configured_to_domainname() {
   assert_success
 
   # Dovecot
-  _run_in_container grep '^postmaster_address' /etc/dovecot/conf.d/15-lda.conf
+  _run_in_container grep '^postmaster_address' /etc/dovecot/dovecot.conf
   assert_output "postmaster_address = postmaster@${EXPECTED_DOMAIN}"
   assert_success
 }
@@ -193,6 +205,7 @@ function _should_be_configured_to_fqdn() {
   assert_success
 
   # Amavis
+  # shellcheck disable=SC2016
   _run_in_container grep '^\$myhostname' /etc/amavis/conf.d/05-node_id
   assert_output "\$myhostname = \"${EXPECTED_FQDN}\";"
   assert_success
@@ -206,7 +219,7 @@ function _should_have_correct_mail_headers() {
   # (eg: OVERRIDE_HOSTNAME or `--hostname mail --domainname example.test`)
   local EXPECTED_HOSTNAME=${3:-${EXPECTED_FQDN}}
 
-  _send_email 'email-templates/existing-user1'
+  _send_email --from 'user@external.tld'
   _wait_for_empty_mail_queue_in_container
   _count_files_in_directory_in_container '/var/mail/localhost.localdomain/user1/new/' '1'
 
@@ -233,8 +246,9 @@ function _should_have_correct_mail_headers() {
   # but Amavis is changing that. It also changes protocol from SMTP to ESMTP.
   assert_line --index 7 --partial 'Received: from localhost (localhost [127.0.0.1])'
   assert_line --index 8 --partial "by ${EXPECTED_FQDN} (Postfix) with ESMTP id"
-  assert_line --index 14 --partial 'Message-Id:'
-  assert_line --index 14 --partial "@${EXPECTED_FQDN}>"
+  assert_line --index 14 'X-MS-Reactions: disallow'
+  assert_line --index 15 --partial 'Message-Id:'
+  assert_line --index 15 --partial "@${EXPECTED_FQDN}>"
 
   # Mail contents example:
   #

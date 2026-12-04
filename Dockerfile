@@ -1,47 +1,60 @@
 # syntax=docker.io/docker/dockerfile:1
 
-# This Dockerfile provides two stages: stage-base and stage-final
-# This is in preparation for more granular stages (eg ClamAV and Fail2Ban split into their own)
-
+# This Dockerfile provides three stages:
+# - stage-base:  installs all packages and third-party software (`build.sh`)
+# - stage-main:  adjusts the installed software for DMS and adds `rootfs/`
+# - stage-final: sets the runtime configuration (ENV, EXPOSE, ENTRYPOINT, CMD) and the image labels
 #
-# Base stage provides all packages, config, and adds scripts
-#
-
-FROM docker.io/debian:11-slim AS stage-base
+# Only instructions of the OCI image specification are used (no `SHELL`, no `HEALTHCHECK`), so every OCI
+# compliant builder (Docker, Podman, Buildah, ...) builds the image without warnings. Without `SHELL`,
+# `RUN` uses `/bin/sh`: heredocs start with `set -e`, and everything that needs Bash lives in a script.
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG DOVECOT_COMMUNITY_REPO=1
+ARG DOVECOT_COMMUNITY_REPO=0
 ARG LOG_LEVEL=trace
 
-SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
+#
+# base stage installs all packages
+#
+
+FROM docker.io/debian:13-slim AS stage-base
+
+ARG DEBIAN_FRONTEND
+ARG DOVECOT_COMMUNITY_REPO
+ARG LOG_LEVEL
 
 # -----------------------------------------------
-# --- Install Basic Software --------------------
+# --- Packages ----------------------------------
 # -----------------------------------------------
 
-COPY target/bin/sedfile /usr/local/bin/sedfile
-RUN <<EOF
-  chmod +x /usr/local/bin/sedfile
-  adduser --quiet --system --group --disabled-password --home /var/lib/clamav --no-create-home --uid 200 clamav
-EOF
+COPY --chmod=+x rootfs/usr/local/bin/sedfile /usr/local/bin/sedfile
+COPY build.sh /build/
+COPY rootfs/usr/local/lib/dms/helpers/log.sh /usr/local/lib/dms/helpers/log.sh
 
-COPY target/scripts/build/* /build/
-COPY target/scripts/helpers/log.sh /usr/local/bin/helpers/log.sh
+RUN /bin/bash /build/build.sh && rm -r /build
 
-RUN /bin/bash /build/packages.sh
+#
+# main stage adjusts the installed software for DMS and adds config and scripts
+#
+
+FROM stage-base AS stage-main
 
 # -----------------------------------------------
-# --- ClamAV & FeshClam -------------------------
+# --- ClamAV & FreshClam ------------------------
 # -----------------------------------------------
 
 # Copy over latest DB updates from official ClamAV image. This is better than running `freshclam`,
 # which would require an extra memory of 500MB+ during an image build.
 # When using `COPY --link`, the `--chown` option is only compatible with numeric ID values.
 # hadolint ignore=DL3021
-COPY --link --chown=200 --from=docker.io/clamav/clamav:latest /var/lib/clamav /var/lib/clamav
+COPY --link --chown=200 --from=docker.io/clamav/clamav-debian:latest /var/lib/clamav /var/lib/clamav
 
 RUN <<EOF
-  echo '0 */6 * * * clamav /usr/bin/freshclam --quiet' >/etc/cron.d/clamav-freshclam
+  set -e
+  # `COPY --link --chown=200` has a bug when built by the buildx docker-container driver.
+  # Restore ownership of parent dirs (Bug: https://github.com/moby/buildkit/issues/3912)
+  chown root:root /var /var/lib
+
   chmod 644 /etc/clamav/freshclam.conf
   sedfile -i 's/Foreground false/Foreground true/g' /etc/clamav/clamd.conf
   mkdir /var/run/clamav
@@ -50,143 +63,52 @@ RUN <<EOF
 EOF
 
 # -----------------------------------------------
-# --- Dovecot -----------------------------------
+# --- Package Configuration ---------------------
 # -----------------------------------------------
 
-COPY target/dovecot/*.inc target/dovecot/*.conf /etc/dovecot/conf.d/
-COPY target/dovecot/sieve/ /etc/dovecot/sieve/
-COPY target/dovecot/dovecot-purge.cron /etc/cron.d/dovecot-purge.disabled
-RUN chmod 0 /etc/cron.d/dovecot-purge.disabled
-WORKDIR /usr/share/dovecot
-
-# hadolint ignore=SC2016,SC2086,SC2069
+# DL4006: the only pipe is `echo | crontab`, `echo` cannot fail
+# hadolint ignore=DL4006,SC2016
 RUN <<EOF
-  sedfile -i -e 's/include_try \/usr\/share\/dovecot\/protocols\.d/include_try \/etc\/dovecot\/protocols\.d/g' /etc/dovecot/dovecot.conf
-  sedfile -i -e 's/#mail_plugins = \$mail_plugins/mail_plugins = \$mail_plugins sieve/g' /etc/dovecot/conf.d/15-lda.conf
-  sedfile -i -e 's/^.*lda_mailbox_autocreate.*/lda_mailbox_autocreate = yes/g' /etc/dovecot/conf.d/15-lda.conf
-  sedfile -i -e 's/^.*lda_mailbox_autosubscribe.*/lda_mailbox_autosubscribe = yes/g' /etc/dovecot/conf.d/15-lda.conf
-  sedfile -i -e 's/^.*postmaster_address.*/postmaster_address = '${POSTMASTER_ADDRESS:="postmaster@domain.com"}'/g' /etc/dovecot/conf.d/15-lda.conf
-  mkdir -p /usr/lib/dovecot/sieve-pipe /usr/lib/dovecot/sieve-filter /usr/lib/dovecot/sieve-global
-  chmod 755 -R /usr/lib/dovecot/sieve-pipe /usr/lib/dovecot/sieve-filter /usr/lib/dovecot/sieve-global
-EOF
+  set -e
 
-# -----------------------------------------------
-# --- Rspamd ------------------------------------
-# -----------------------------------------------
-
-COPY target/rspamd/local.d/ /etc/rspamd/local.d/
-
-# -----------------------------------------------
-# --- LDAP & SpamAssassin's Cron ----------------
-# -----------------------------------------------
-
-COPY target/dovecot/dovecot-ldap.conf.ext /etc/dovecot
-COPY \
-  target/postfix/ldap-users.cf \
-  target/postfix/ldap-groups.cf \
-  target/postfix/ldap-aliases.cf \
-  target/postfix/ldap-domains.cf \
-  target/postfix/ldap-senders.cf \
-  /etc/postfix/
-
-# hadolint ignore=SC2016
-RUN <<EOF
-  sedfile -i -r 's/^(CRON)=0/\1=1/g' /etc/default/spamassassin
+  # SpamAssassin: cron job, update hook and KAM channel key
+  # ref: https://github.com/docker-mailserver/docker-mailserver/pull/3403#discussion_r1306282387
+  echo 'CRON=1' >/etc/default/spamassassin
   sedfile -i -r 's/^\$INIT restart/supervisorctl restart amavis/g' /etc/spamassassin/sa-update-hooks.d/amavisd-new
-  mkdir -p /etc/spamassassin/kam/
+  mkdir /etc/spamassassin/kam/
   curl -sSfLo /etc/spamassassin/kam/kam.sa-channels.mcgrail.com.key https://mcgrail.com/downloads/kam.sa-channels.mcgrail.com.key
-EOF
 
-# -----------------------------------------------
-# --- PostSRSD, Postgrey & Amavis ---------------
-# -----------------------------------------------
-
-COPY target/postsrsd/postsrsd /etc/default/postsrsd
-COPY target/postgrey/postgrey /etc/default/postgrey
-COPY target/postgrey/postgrey.init /etc/init.d/postgrey
-RUN <<EOF
-  chmod 755 /etc/init.d/postgrey
+  # Postgrey: run directory and client whitelist
   mkdir /var/run/postgrey
   chown postgrey:postgrey /var/run/postgrey
-  curl -Lsfo /etc/postgrey/whitelist_clients https://postgrey.schweikert.ch/pub/postgrey_whitelist_clients
-EOF
+  curl -Lsfo /etc/postgrey/whitelist_clients https://raw.githubusercontent.com/schweikert/postgrey/master/postgrey_whitelist_clients
 
-COPY target/amavis/conf.d/* /etc/amavis/conf.d/
-COPY target/amavis/postfix-amavis.cf /etc/dms/postfix/master.d/
-RUN <<EOF
+  # Amavis: enable the `bypass` settings of the content filter mode
   sedfile -i -r 's/#(@|   \\%)bypass/\1bypass/g' /etc/amavis/conf.d/15-content_filter_mode
+
+  # Users and groups
   # add users clamav and amavis to each others group
   adduser clamav amavis
   adduser amavis clamav
   # no syslog user in Debian compared to Ubuntu
   adduser --system syslog
-  useradd -u 5000 -d /home/docker -s /bin/bash -p "$(echo docker | openssl passwd -1 -stdin)" docker
+  adduser docker --system --uid 5000 --group
+
+  # Amavis: delete old quarantined virus mails (see `VIRUSMAILS_DELETE_DELAY`)
   echo "0 4 * * * /usr/local/bin/virus-wiper" | crontab -
-  chmod 644 /etc/amavis/conf.d/*
-EOF
 
-# overcomplication necessary for CI
-RUN <<EOF
-  for _ in {1..10}; do
-    su - amavis -c "razor-admin -create"
-    sleep 3
-    if su - amavis -c "razor-admin -register"; then
-      EC=0
-      break
-    else
-      EC=${?}
-    fi
-  done
-  exit ${EC}
-EOF
+  # postfix-mta-sts-daemon: run directory
+  mkdir /var/run/mta-sts
+  chown -R _mta-sts:root /var/run/mta-sts
 
-# -----------------------------------------------
-# --- Fail2Ban, DKIM & DMARC --------------------
-# -----------------------------------------------
-
-COPY target/fail2ban/jail.local /etc/fail2ban/jail.local
-COPY target/fail2ban/fail2ban.d/fixes.local /etc/fail2ban/fail2ban.d/fixes.local
-RUN <<EOF
-  ln -s /var/log/mail/mail.log /var/log/mail.log
-  # disable sshd jail
-  rm /etc/fail2ban/jail.d/defaults-debian.conf
-  mkdir /var/run/fail2ban
-EOF
-
-COPY target/opendkim/opendkim.conf /etc/opendkim.conf
-COPY target/opendkim/default-opendkim /etc/default/opendkim
-
-COPY target/opendmarc/opendmarc.conf /etc/opendmarc.conf
-COPY target/opendmarc/default-opendmarc /etc/default/opendmarc
-COPY target/opendmarc/ignore.hosts /etc/opendmarc/ignore.hosts
-
-# -----------------------------------------------
-# --- Fetchmail, Postfix & Let'sEncrypt ---------
-# -----------------------------------------------
-
-# Remove invalid URL from SPF message
-# https://bugs.launchpad.net/spf-engine/+bug/1896912
-RUN echo 'Reason_Message = Message {rejectdefer} due to: {spf}.' >>/etc/postfix-policyd-spf-python/policyd-spf.conf
-
-COPY target/fetchmail/fetchmailrc /etc/fetchmailrc_general
-COPY target/postfix/main.cf target/postfix/master.cf /etc/postfix/
-
-# DH parameters for DHE cipher suites, ffdhe4096 is the official standard 4096-bit DH params now part of TLS 1.3
-# This file is for TLS <1.3 handshakes that rely on DHE cipher suites
-# Handled at build to avoid failures by doveadm validating ssl_dh filepath in 10-ssl.auth (eg generate-accounts)
-COPY target/shared/ffdhe4096.pem /etc/postfix/dhparams.pem
-COPY target/shared/ffdhe4096.pem /etc/dovecot/dh.pem
-
-COPY \
-  target/postfix/header_checks.pcre \
-  target/postfix/sender_header_filter.pcre \
-  target/postfix/sender_login_maps.pcre \
-  /etc/postfix/maps/
-
-RUN <<EOF
+  # Postfix: remove invalid URL from SPF message (https://bugs.launchpad.net/spf-engine/+bug/1896912)
+  echo 'Reason_Message = Message {rejectdefer} due to: {spf}.' >>/etc/postfix-policyd-spf-python/policyd-spf.conf
   : >/etc/aliases
+
+  # Fetchmail: start the daemon and provide its run directory
   sedfile -i 's/START_DAEMON=no/START_DAEMON=yes/g' /etc/default/fetchmail
-  mkdir /var/run/fetchmail && chown fetchmail /var/run/fetchmail
+  mkdir /var/run/fetchmail
+  chown fetchmail /var/run/fetchmail
 EOF
 
 # -----------------------------------------------
@@ -194,8 +116,14 @@ EOF
 # -----------------------------------------------
 
 RUN <<EOF
+  set -e
+
+  # The logs of all services live in `/var/log/mail/`
+  ln -s  /var/log/mail/mail.log     /var/log/mail.log
+  ln -sf /var/log/mail/fail2ban.log /var/log/fail2ban.log
+
   sedfile -i -r "/^#?compress/c\compress\ncopytruncate" /etc/logrotate.conf
-  mkdir -p /var/log/mail
+  mkdir /var/log/mail
   chown syslog:root /var/log/mail
   touch /var/log/mail/clamav.log
   chown -R clamav:root /var/log/mail/clamav.log
@@ -211,72 +139,64 @@ RUN <<EOF
   sedfile -i -r '/postrotate/,/endscript/d' /etc/logrotate.d/clamav-freshclam
   sedfile -i -r 's|/var/log/mail|/var/log/mail/mail|g' /etc/logrotate.d/rsyslog
   sedfile -i -r '/\/var\/log\/mail\/mail.log/d' /etc/logrotate.d/rsyslog
+  sedfile -i    's|^/var/log/fail2ban.log {$|/var/log/mail/fail2ban.log {|' /etc/logrotate.d/fail2ban
   # prevent syslog logrotate warnings
   sedfile -i -e 's/\(printerror "could not determine current runlevel"\)/#\1/' /usr/sbin/invoke-rc.d
   sedfile -i -e 's/^\(POLICYHELPER=\).*/\1/' /usr/sbin/invoke-rc.d
   # prevent syslog warning about imklog permissions
   sedfile -i -e 's/^module(load=\"imklog\")/#module(load=\"imklog\")/' /etc/rsyslog.conf
-  # prevent email when /sbin/init or init system is not existing
-  sedfile -i -e 's|invoke-rc.d rsyslog rotate > /dev/null|/usr/bin/supervisorctl signal hup rsyslog >/dev/null|g' /usr/lib/rsyslog/rsyslog-rotate
+  # this change is for our alternative process manager rather than part of
+  # a fix related to the change preceding it.
+  printf '\n%s\n' '/usr/bin/supervisorctl signal hup rsyslog >/dev/null' >>/usr/lib/rsyslog/rsyslog-rotate
 EOF
 
-# -----------------------------------------------
-# --- Logwatch ----------------------------------
-# -----------------------------------------------
-
-COPY target/logwatch/maillog.conf /etc/logwatch/conf/logfiles/maillog.conf
+# `pidproxy` (used for Postfix) checks only every 5 seconds whether its child exited, which outlasts `startsecs`:
+RUN sedfile -i 's/time.sleep(5)/time.sleep(0.2)/' /usr/lib/python3/dist-packages/supervisor/pidproxy.py
 
 # -----------------------------------------------
-# --- Supervisord & Start -----------------------
+# --- Configuration -----------------------------
 # -----------------------------------------------
 
-COPY target/supervisor/supervisord.conf /etc/supervisor/supervisord.conf
-COPY target/supervisor/conf.d/* /etc/supervisor/conf.d/
-
-# -----------------------------------------------
-# --- Scripts & Miscellaneous--------------------
-# -----------------------------------------------
-
+# `rootfs/` mirrors the filesystem of the container: every file is copied to the same path it has in the image (minus the `rootfs/` prefix).
+# It is copied after the `RUN` instructions above, which only modify files shipped by the packages.
+#
+# DMS owns the complete Dovecot config (`build.sh` removed the one packaged by Debian / Dovecot CE):
+# - `features/` holds the optional parts that are available. Startup copies the enabled ones to `features.d/`, which is empty until then.
+# - `dovecot.conf` includes `features.d/*.conf` first and `conf.d/*.conf` afterwards, so user supplied files in `conf.d/` can override the features.
+# - `masterdb` is the (empty) passdb of Dovecot master users, it is always included by `dovecot.conf`.
+COPY rootfs/etc/ /etc/
 RUN <<EOF
-  rm -rf /usr/share/locale/*
-  rm -rf /usr/share/man/*
-  rm -rf /usr/share/doc/*
-  update-locale
-  rm /etc/postsrsd.secret
-  rm /etc/cron.daily/00logwatch
+  set -e
+  mkdir /etc/dovecot/conf.d /etc/dovecot/features.d
+  install --mode 640 --owner dovecot --group dovecot /dev/null /etc/dovecot/masterdb
+  chmod 0 /etc/cron.d/dovecot-purge.disabled
+  chmod 644 /etc/amavis/conf.d/*
 EOF
 
-COPY VERSION /
+# -----------------------------------------------
+# --- Scripts -----------------------------------
+# -----------------------------------------------
 
-COPY \
-  target/bin/* \
-  target/scripts/*.sh \
-  target/scripts/startup/*.sh \
-  /usr/local/bin/
-
-RUN chmod +x /usr/local/bin/*
-
-COPY target/scripts/helpers /usr/local/bin/helpers
-COPY target/scripts/startup/setup.d /usr/local/bin/setup.d
+# `rootfs/usr/local/bin/` holds the commands (in `PATH`), `rootfs/usr/local/lib/dms/` holds everything they and the startup sequence `source`.
+COPY --chmod=755 rootfs/usr/local/ /usr/local/
 
 #
-# Final stage focuses only on image config
+# final stage focuses only on image config
 #
 
-FROM stage-base AS stage-final
+FROM stage-main AS stage-final
+ARG DMS_RELEASE=edge
 ARG VCS_REVISION=unknown
-ARG VCS_VERSION=edge
 
 WORKDIR /
 EXPOSE 25 587 143 465 993 110 995 4190
 ENTRYPOINT ["/usr/bin/dumb-init", "--"]
 CMD ["supervisord", "-c", "/etc/supervisor/supervisord.conf"]
 
-# These ENVs are referenced in target/supervisor/conf.d/saslauth.conf
-# and must be present when supervisord starts. Introduced by PR:
+# These ENVs are referenced in the supervisor configs `rootfs/etc/supervisor/conf.d/dms-services.conf` (Postgrey, Fetchmail)
+# and `rootfs/etc/supervisor/conf.d/saslauth.conf` (SASLAuthd) and must be present when supervisord starts. Introduced by PR:
 # https://github.com/docker-mailserver/docker-mailserver/pull/676
-# These ENV are also configured with the same defaults at:
-# https://github.com/docker-mailserver/docker-mailserver/blob/672e9cf19a3bb1da309e8cea6ee728e58f905366/target/scripts/helpers/variables.sh
+# The defaults of the Postgrey and Fetchmail ENVs are also set in `rootfs/usr/local/lib/dms/startup/variables-stack.sh`.
 ENV FETCHMAIL_POLL=300
 ENV POSTGREY_AUTO_WHITELIST_CLIENTS=5
 ENV POSTGREY_DELAY=300
@@ -289,11 +209,12 @@ LABEL org.opencontainers.image.title="docker-mailserver"
 LABEL org.opencontainers.image.vendor="The Docker Mailserver Organization"
 LABEL org.opencontainers.image.authors="The Docker Mailserver Organization on GitHub"
 LABEL org.opencontainers.image.licenses="MIT"
-LABEL org.opencontainers.image.description="A fullstack but simple mail server (SMTP, IMAP, LDAP, Antispam, Antivirus, etc.). Only configuration files, no SQL database."
+LABEL org.opencontainers.image.description="A production-ready fullstack but simple containerized mail server that uses only configuration files, no SQL database."
 LABEL org.opencontainers.image.url="https://github.com/docker-mailserver"
 LABEL org.opencontainers.image.documentation="https://github.com/docker-mailserver/docker-mailserver/blob/master/README.md"
 LABEL org.opencontainers.image.source="https://github.com/docker-mailserver/docker-mailserver"
 # ARG invalidates cache when it is used by a layer (implicitly affects RUN)
 # Thus to maximize cache, keep these lines last:
 LABEL org.opencontainers.image.revision=${VCS_REVISION}
-LABEL org.opencontainers.image.version=${VCS_VERSION}
+LABEL org.opencontainers.image.version=${DMS_RELEASE}
+ENV DMS_RELEASE=${DMS_RELEASE}
