@@ -1,0 +1,11 @@
+---
+# > https://github.com/Snawoot/postfix-mta-sts-resolver/blob/master/man/mta-sts-daemon.yml.5.adoc
+path: /var/run/mta-sts/daemon.sock
+mode: 438  # 0666 in octal
+cache:
+  type: sqlite
+  options:
+    filename: /var/lib/mta-sts/cache.db
+# Postfix 3.10+ ignores the TLSRPT attributes unless `smtp_tlsrpt_enable = yes`.
+default_zone:
+  tlsrpt: true

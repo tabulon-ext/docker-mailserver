@@ -17,8 +17,7 @@
 # This function is internal and should not be used in tests.
 function __initialize_variables() {
   function __check_if_set() {
-    if [[ ${!1+set} != 'set' ]]
-    then
+    if [[ -z ${!1:-} ]]; then
       echo "ERROR: (helper/setup.sh) '${1:?No variable name given to __check_if_set}' is not set" >&2
       exit 1
     fi
@@ -30,8 +29,7 @@ function __initialize_variables() {
     'CONTAINER_NAME'
   )
 
-  for VARIABLE in "${REQUIRED_VARIABLES_FOR_TESTS[@]}"
-  do
+  for VARIABLE in "${REQUIRED_VARIABLES_FOR_TESTS[@]}"; do
     __check_if_set "${VARIABLE}"
   done
 
@@ -64,15 +62,14 @@ function _duplicate_config_for_container() {
   local OUTPUT_FOLDER
   OUTPUT_FOLDER=$(_print_private_config_path "${2}")
 
-  if [[ -z ${OUTPUT_FOLDER} ]]
-  then
+  if [[ -z ${OUTPUT_FOLDER} ]]; then
     echo "'OUTPUT_FOLDER' in '_duplicate_config_for_container' is empty" >&2
     return 1
   fi
 
   rm -rf "${OUTPUT_FOLDER:?}/"
   mkdir -p "${OUTPUT_FOLDER}"
-  cp -r "${REPOSITORY_ROOT}/test/config/${1:?}/." "${OUTPUT_FOLDER}" || return $?
+  cp -R "${REPOSITORY_ROOT}/test/config/${1:?}/." "${OUTPUT_FOLDER}" || return $?
 
   echo "${OUTPUT_FOLDER}"
 }
@@ -99,20 +96,19 @@ function _init_with_defaults() {
   export TEST_TMP_CONFIG
   TEST_TMP_CONFIG=$(_duplicate_config_for_container . "${CONTAINER_NAME}")
 
-  # Common complimentary test files, read-only safe to share across containers:
-  export TEST_FILES_CONTAINER_PATH='/tmp/docker-mailserver-test'
-  export TEST_FILES_VOLUME="${REPOSITORY_ROOT}/test/test-files:${TEST_FILES_CONTAINER_PATH}:ro"
+  # Common complimentary test fixtures (`test/fixtures/`), read-only safe to share across containers:
+  export TEST_FIXTURES_CONTAINER_PATH='/tmp/docker-mailserver-test'
+  export TEST_FIXTURES_VOLUME="${REPOSITORY_ROOT}/test/fixtures:${TEST_FIXTURES_CONTAINER_PATH}:ro"
 
   # The config volume cannot be read-only as some data needs to be written at container startup
   #
-  # - two sed failures (unknown lines)
   # - dovecot-quotas.cf (setup-stack.sh:_setup_dovecot_quotas)
   # - postfix-aliases.cf (setup-stack.sh:_setup_postfix_aliases)
   # TODO: Check how many tests need write access. Consider using `docker create` + `docker cp` for easier cleanup.
   export TEST_CONFIG_VOLUME="${TEST_TMP_CONFIG}:/tmp/docker-mailserver"
 
   # Default Root CA cert used in TLS tests with `openssl` commands:
-  export TEST_CA_CERT="${TEST_FILES_CONTAINER_PATH}/ssl/example.test/with_ca/ecdsa/ca-cert.ecdsa.pem"
+  export TEST_CA_CERT="${TEST_FIXTURES_CONTAINER_PATH}/tls/example.test/with_ca/ecdsa/ca-cert.ecdsa.pem"
 }
 
 
@@ -157,17 +153,19 @@ function _common_container_create() {
   run docker create \
     --tty \
     --name "${CONTAINER_NAME}" \
-    --hostname "${TEST_FQDN:-mail.example.test}" \
-    --volume "${TEST_FILES_VOLUME}" \
+    --env DMS_FQDN="${TEST_FQDN:-mail.example.test}" \
+    --volume "${TEST_FIXTURES_VOLUME}" \
     --volume "${TEST_CONFIG_VOLUME}" \
-    --env ENABLE_AMAVIS=0 \
-    --env ENABLE_CLAMAV=0 \
-    --env ENABLE_UPDATE_CHECK=0 \
-    --env ENABLE_SPAMASSASSIN=0 \
-    --env ENABLE_FAIL2BAN=0 \
-    --env POSTFIX_INET_PROTOCOLS=ipv4 \
-    --env DOVECOT_INET_PROTOCOLS=ipv4 \
-    --env LOG_LEVEL=debug \
+    --env DMS_ENABLE_AMAVIS=0 \
+    --env DMS_ENABLE_RSPAMD=0 \
+    --env DMS_ENABLE_CLAMAV=0 \
+    --env DMS_ENABLE_UPDATE_CHECK=0 \
+    --env DMS_ENABLE_SPAMASSASSIN=0 \
+    --env DMS_ENABLE_FAIL2BAN=0 \
+    --env DMS_POSTFIX_INET_PROTOCOLS=ipv4 \
+    --env DMS_DOVECOT_INET_PROTOCOLS=ipv4 \
+    --env DMS_LOG_LEVEL=debug \
+    --env DMS_SSL_TYPE=none \
     "${X_EXTRA_ARGS[@]}" \
     "${IMAGE_NAME}"
 
@@ -204,4 +202,34 @@ function _common_container_setup() {
 function _default_teardown() {
   local TARGET_CONTAINER_NAME=${1:-${CONTAINER_NAME}}
   docker rm -f "${TARGET_CONTAINER_NAME}"
+}
+
+# Sets `CLAMAV_DATABASE` to a directory with the ClamAV signature database, which the DMS image does not contain.
+# It is copied from the official image once and then shared by all tests (CI caches the directory, see `generic_test.yml`),
+# because downloads from the ClamAV servers are rate limited.
+#
+# Mount it with `--volume "${CLAMAV_DATABASE}:/var/lib/clamav:ro"`, so that DMS does not download the database.
+function _provide_clamav_database() {
+  export CLAMAV_DATABASE="${REPOSITORY_ROOT}/test/duplicate_configs/clamav-database"
+
+  # Test files run in parallel, so only one of them may create the directory (this file only serves as the lock)
+  local LOCK
+  exec {LOCK}<"${REPOSITORY_ROOT}/test/helper/setup.bash"
+  flock "${LOCK}"
+
+  if [[ ! -d ${CLAMAV_DATABASE} ]]; then
+    local DATABASE_CONTAINER
+    DATABASE_CONTAINER=$(docker create docker.io/clamav/clamav-debian:latest)
+
+    mkdir -p "${CLAMAV_DATABASE%/*}"
+    rm -rf "${CLAMAV_DATABASE}.tmp"
+    docker cp "${DATABASE_CONTAINER}:/var/lib/clamav" "${CLAMAV_DATABASE}.tmp" || { docker rm --volumes "${DATABASE_CONTAINER}" ; return 1 ; }
+    docker rm --volumes "${DATABASE_CONTAINER}"
+
+    # The user `clamav` of DMS has a different UID than the one in the official image
+    chmod 755 "${CLAMAV_DATABASE}.tmp"
+    mv "${CLAMAV_DATABASE}.tmp" "${CLAMAV_DATABASE}"
+  fi
+
+  exec {LOCK}<&-
 }

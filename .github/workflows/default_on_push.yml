@@ -1,39 +1,51 @@
-name: 'Build, Test & Deploy'
+---
+name: Build, Test & Deploy
 
-on:
+on: # yamllint disable-line rule:truthy
   workflow_dispatch:
   push:
     branches:
       - master
     paths:
-      - target/**
+      - rootfs/**
       - .dockerignore
       - .gitmodules
-      - Dockerfile
+      - Containerfile
       - setup.sh
     tags:
       - '*.*.*'
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build-image:
-    name: 'Build AMD64 Image'
-    uses: docker-mailserver/docker-mailserver/.github/workflows/generic_build.yml@master
+    name: Build AMD64 Image
+    uses: ./.github/workflows/generic_build.yml
+
+  build-image-arm64:
+    name: Build ARM64 Image
+    uses: ./.github/workflows/generic_build.yml
+    with:
+      platforms: linux/arm64
+      runner: ubuntu-24.04-arm
 
   run-tests:
-    name: 'Test AMD64 Image'
+    name: Test AMD64 Image
     needs: build-image
-    uses: docker-mailserver/docker-mailserver/.github/workflows/generic_test.yml@master
-    with:
-      cache-key: ${{ needs.build-image.outputs.build-cache-key }}
+    uses: ./.github/workflows/generic_test.yml
 
   publish-images:
-    name: 'Publish AMD64 and ARM64 Image'
-    needs: [build-image, run-tests]
-    uses: docker-mailserver/docker-mailserver/.github/workflows/generic_publish.yml@master
-    with:
-      cache-key: ${{ needs.build-image.outputs.build-cache-key }}
-    secrets: inherit
+    name: Publish AMD64 and ARM64 Image
+    needs: [build-image, build-image-arm64, run-tests]
+    uses: ./.github/workflows/generic_publish.yml
+    permissions:
+      contents: read
+      packages: write # Publish the image to GHCR.
+      id-token: write # Sign the build provenance attestations.
+      attestations: write # Store the build provenance attestations.
+    secrets:
+      DOCKER_REPOSITORY: ${{ secrets.DOCKER_REPOSITORY }}
+      GHCR_REPOSITORY: ${{ secrets.GHCR_REPOSITORY }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}

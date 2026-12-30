@@ -1,0 +1,448 @@
+# syntax=docker.io/docker/dockerfile:1
+
+# The `downloads` stages fetch the third-party software, the last stage builds the image.
+#
+# What changes most often comes last, so that an update rebuilds (and users download) as few layers as possible:
+# Debian packages, third-party software, adjustments to the installed software, `rootfs/`, image metadata.
+#
+# Only instructions of the OCI image specification are used (no `SHELL`, no `HEALTHCHECK`), so every OCI
+# compliant builder (Docker, Podman, Buildah, ...) builds the image without warnings (except Buildah and Podman
+# with `--isolation chroot`, which cannot run heredocs that start with a shebang). Without `SHELL`,
+# `RUN` uses `/bin/sh`: heredocs start with `set -e`, and those that need Bash start with a shebang.
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG DOVECOT_COMMUNITY_REPO=0
+
+#
+# downloads stages fetch and verify third-party software
+#
+# To update a version, change the URL and the checksum of both architectures.
+#
+# DMS only supports the Rspamd package built by the Rspamd project (AMD64 + ARM64),
+# as the version in Debian stable is a major version behind.
+#
+# The release is pinned: The package index of the Rspamd APT repo only lists the newest
+# release, so the `.deb` of the pinned release is downloaded from the repo's pool instead.
+# The apt repo is not added, so an upgrade of the system packages never replaces Rspamd.
+#
+# https://rspamd.com/apt-stable/pool/main/r/rspamd/
+# https://rspamd.com/downloads.html#debian-and-ubuntu-linux
+#
+
+FROM scratch AS downloads-amd64
+ADD --checksum=sha256:df94e0ce3658897a5677958417347e1109f91f72b9f75b8fe8f028a70c90b766 \
+  https://github.com/01mf02/jaq/releases/download/v3.1.2/jaq-x86_64-unknown-linux-gnu /jaq
+ADD --checksum=sha256:af5005fcd9f2c80093e182c89b2438fe2944e872438709abb6c32082c1119608 \
+  https://rspamd.com/apt-stable/pool/main/r/rspamd/rspamd_4.3.5-1~177a18a~trixie_amd64.deb /rspamd.deb
+
+FROM scratch AS downloads-arm64
+ADD --checksum=sha256:1aa1b9c0a3b73f016f6a8d407fa21a89174d01a8e4b9df449eaad49603426734 \
+  https://github.com/01mf02/jaq/releases/download/v3.1.2/jaq-aarch64-unknown-linux-gnu /jaq
+ADD --checksum=sha256:4684dc95d238d7da16b34127bf76008da121cd92a0ec14f91097228e9cacbb49 \
+  https://rspamd.com/apt-stable/pool/main/r/rspamd/rspamd_4.3.5-1~177a18a~trixie_arm64.deb /rspamd.deb
+
+# hadolint ignore=DL3006
+FROM downloads-${TARGETARCH} AS downloads
+# upstream1 was withdrawn (wrong install paths); use upstream2:
+# https://github.com/fail2ban/fail2ban/issues/4222
+#
+# Before you update the checksum, verify the signature (`.asc` next to the `.deb`) with the key
+# 8738 559E 26F6 71DF 9E2C  6D9E 683B F1BE BD0A 882C (hkps://keyserver.ubuntu.com).
+ADD --checksum=sha256:3510ee97a0a3cfdf4c1d7dcaeb15a36a1f7aaf6a488f18373c97561c55754019 \
+  https://github.com/fail2ban/fail2ban/releases/download/1.1.1/fail2ban_1.1.1-1.upstream2_all.deb /fail2ban.deb
+
+#
+# last stage builds the image
+#
+# Each step deletes the package lists and documentation it added, otherwise they stay in its layer.
+#
+
+FROM docker.io/debian:13-slim
+
+ARG DEBIAN_FRONTEND
+
+# Hadolint does not read the shebang of heredocs and does not see `pipefail` in them (DL4006). `ARG` resets the shell:
+# hadolint shell=/bin/bash
+
+# -----------------------------------------------
+# --- System ------------------------------------
+# -----------------------------------------------
+
+RUN <<EOF
+#!/bin/bash
+  set -eE -u -o pipefail
+  shopt -s inherit_errexit
+
+  apt-get -y update
+  apt-get -y upgrade
+
+  EARLY_PACKAGES=(
+    # Required to create the `clamav` user with a fixed UID (see below):
+    adduser
+    # Required to support adding third-party repos (/etc/apt/sources.list.d) as alternative package sources (eg: Dovecot CE):
+    ca-certificates curl gnupg
+    # Avoid problems with SA / Amavis (https://github.com/docker-mailserver/docker-mailserver/pull/3403#pullrequestreview-1596689953):
+    systemd-standalone-sysusers
+  )
+  apt-get -y install --no-install-recommends "${EARLY_PACKAGES[@]}" 2>/dev/null
+
+  # Keep the UID of `clamav` stable, because its files are stored in the state volume:
+  # When the `clamav` package is later installed it will use this UID instead (otherwise value assigned would vary when modifying the package list).
+  # https://github.com/docker-mailserver/docker-mailserver/issues/2942#issuecomment-1383512079
+  adduser --quiet --system --group --disabled-password --home /var/lib/clamav --no-create-home --uid 200 clamav
+
+  rm -rf /usr/share/doc/* /usr/share/locale/* /usr/share/man/* /var/lib/apt/lists/*
+EOF
+
+# -----------------------------------------------
+# --- Packages ----------------------------------
+# -----------------------------------------------
+
+RUN <<EOF
+#!/bin/bash
+  set -eE -u -o pipefail
+  shopt -s inherit_errexit
+
+  ANTI_VIRUS_SPAM_PACKAGES=(
+    clamav clamav-daemon
+    # spamassassin is used only with amavisd-new
+    amavisd-new spamassassin
+  )
+
+  # predominantly for Amavis support
+  CODECS_PACKAGES=(
+    altermime arj bzip2
+    cabextract cpio file
+    gzip lhasa lz4
+    lrzip lzop nomarch
+    p7zip-full pax rpm2cpio
+    unrar-free unzip xz-utils
+  )
+
+  MISCELLANEOUS_PACKAGES=(
+    binutils bsd-mailx
+    dbconfig-no-thanks dumb-init iproute2
+    libdate-manip-perl libldap-common libmail-spf-perl libnet-dns-perl
+    logwatch netcat-openbsd
+    nftables # primarily for Fail2Ban
+    rsyslog supervisor swaks
+    # provides the default "snakeoil" cert for Dovecot and Postfix, Debian's `dovecot-core`
+    # depends on it but the Dovecot CE package does not:
+    ssl-cert
+    uuid # used for file-locking
+    whois
+  )
+
+  POSTFIX_PACKAGES=(
+    pflogsumm postgrey postfix postfix-ldap postfix-mta-sts-resolver
+    postfix-pcre postfix-policyd-spf-python postsrsd
+  )
+
+  MAIL_PROGRAMS_PACKAGES=(
+    opendkim opendkim-tools
+    opendmarc libsasl2-modules sasl2-bin
+  )
+
+  # These packages support community contributed features.
+  # If they cause too much maintenance burden in future, they are liable for removal.
+  COMMUNITY_PACKAGES=(
+    fetchmail getmail6
+  )
+
+  # `bind9-dnsutils` provides the `dig` command
+  # `iputils-ping` provides the `ping` command
+  DEBUG_PACKAGES=(
+    bind9-dnsutils iputils-ping less nano
+  )
+
+  apt-get -y update
+  apt-get -y install --no-install-recommends \
+    "${ANTI_VIRUS_SPAM_PACKAGES[@]}" \
+    "${CODECS_PACKAGES[@]}" \
+    "${MISCELLANEOUS_PACKAGES[@]}" \
+    "${POSTFIX_PACKAGES[@]}" \
+    "${MAIL_PROGRAMS_PACKAGES[@]}" \
+    "${DEBUG_PACKAGES[@]}" \
+    "${COMMUNITY_PACKAGES[@]}"
+
+  # Delete sensitive files (secrets)
+  rm /etc/postsrsd.secret
+
+  # Delete the default logwatch cronjob
+  rm /etc/cron.daily/00logwatch
+
+  # Irrelevant config for DMS:
+  # Creating a separate syslog socket was necessary as Debian configured
+  # Postfix to run via chroot jail (DMS avoids that intentionally).
+  rm /etc/rsyslog.d/postfix.conf
+
+  rm -rf /usr/share/doc/* /usr/share/locale/* /usr/share/man/* /var/lib/apt/lists/*
+EOF
+
+# -----------------------------------------------
+# --- Dovecot -----------------------------------
+# -----------------------------------------------
+
+ARG DOVECOT_COMMUNITY_REPO
+
+# hadolint shell=/bin/bash
+# hadolint ignore=DL4006
+RUN <<EOF
+#!/bin/bash
+  set -eE -u -o pipefail
+  shopt -s inherit_errexit
+
+  DOVECOT_PACKAGES=(
+    dovecot-core
+    dovecot-lmtpd
+    dovecot-imapd
+    dovecot-pop3d
+    dovecot-sieve
+    dovecot-managesieved
+    dovecot-ldap
+    dovecot-flatcurve
+
+    # Additional Dovecot packages for supporting the DMS community (docs-only guide contributions)
+    dovecot-auth-lua
+    dovecot-solr
+  )
+
+  # NOTE: (Opt-in via ENV) Change repo source for dovecot packages
+  #       to a third-party repo maintained by Dovecot.
+  # NOTE: Arch restriction required because AMD64 / x86_64 is the
+  #       only arch supported from the Dovecot CE repo.
+  # Repo: https://repo.dovecot.org/ce-2.4-latest/debian/trixie/dists/trixie/main/
+  # Docs: https://repo.dovecot.org/#debian
+  if [[ ${DOVECOT_COMMUNITY_REPO} -eq 1 ]] && [[ $(uname --machine) == 'x86_64' ]]; then
+    curl -fsSL https://repo.dovecot.org/DOVECOT-REPO-GPG-2.4 \
+      | gpg --dearmor > /usr/share/keyrings/upstream-dovecot.gpg
+    cat >/etc/apt/sources.list.d/upstream-dovecot.sources <<SOURCES
+Types: deb
+URIs: https://repo.dovecot.org/ce-2.4-latest/debian/trixie
+Suites: trixie
+Components: main
+Signed-By: /usr/share/keyrings/upstream-dovecot.gpg
+SOURCES
+
+    # This repo instead provides `dovecot-auth-lua` as a transitional package to `dovecot-lua`,
+    # thus this extra package is required to retain lua support:
+    DOVECOT_PACKAGES+=(dovecot-lua)
+  fi
+
+  apt-get -y update
+  apt-get -y install --no-install-recommends "${DOVECOT_PACKAGES[@]}"
+
+  # DMS ships its own Dovecot config (`rootfs/etc/dovecot/`, copied below) that does not depend on the
+  # layout of Debian's or the Dovecot CE packages. This includes FTS (flatcurve) being disabled by default.
+  rm -rf /etc/dovecot/dovecot.conf /etc/dovecot/conf.d
+
+  rm -rf /usr/share/doc/* /usr/share/locale/* /usr/share/man/* /var/lib/apt/lists/*
+EOF
+
+# -----------------------------------------------
+# --- Third-Party Software ----------------------
+# -----------------------------------------------
+
+# Each step mounts only the file it needs, otherwise an update of any download rebuilds all of them.
+
+RUN --mount=type=bind,from=downloads,source=/fail2ban.deb,target=/tmp/fail2ban.deb <<EOF
+#!/bin/bash
+  set -eE -u -o pipefail
+  shopt -s inherit_errexit
+
+  # Optional dependencies (https://github.com/docker-mailserver/docker-mailserver/pull/3403#discussion_r1306581431):
+  apt-get -y update
+  apt-get -y install --no-install-recommends /tmp/fail2ban.deb python3-pyinotify python3-dnspython
+
+  rm -rf /usr/share/doc/* /usr/share/locale/* /usr/share/man/* /var/lib/apt/lists/*
+EOF
+
+RUN --mount=type=bind,from=downloads,source=/rspamd.deb,target=/tmp/rspamd.deb <<EOF
+#!/bin/bash
+  set -eE -u -o pipefail
+  shopt -s inherit_errexit
+
+  apt-get -y update
+  apt-get -y install --no-install-recommends /tmp/rspamd.deb valkey-server
+
+  rm -rf /usr/share/doc/* /usr/share/locale/* /usr/share/man/* /var/lib/apt/lists/*
+EOF
+
+COPY --link --chmod=755 --from=downloads /jaq /usr/local/bin/jaq
+
+# -----------------------------------------------
+# --- Adjustments -------------------------------
+# -----------------------------------------------
+
+# hadolint shell=/bin/sh
+
+# `sedfile` is used by the `RUN` instructions below
+COPY --chmod=755 rootfs/usr/local/bin/sedfile /usr/local/bin/sedfile
+COPY rootfs/usr/local/lib/dms/helpers/log.sh /usr/local/lib/dms/helpers/log.sh
+
+# -----------------------------------------------
+# --- ClamAV & FreshClam ------------------------
+# -----------------------------------------------
+
+# The image does not contain the signature database, `clamav-service.sh` downloads it on the first start.
+RUN <<EOF
+  set -e
+
+  # The packages leave this change to systemd:
+  chown clamav:clamav /var/lib/clamav
+  chmod 644 /etc/clamav/freshclam.conf
+  sedfile -i 's/Foreground false/Foreground true/g' /etc/clamav/clamd.conf
+  mkdir /var/run/clamav
+  chown -R clamav:root /var/run/clamav
+  rm -rf /var/log/clamav/
+EOF
+
+# -----------------------------------------------
+# --- Package Configuration ---------------------
+# -----------------------------------------------
+
+# DL4006: the only pipe is `echo | crontab`, `echo` cannot fail
+# hadolint ignore=DL4006,SC2016
+RUN <<EOF
+  set -e
+
+  # SpamAssassin: cron job, update hook and KAM channel key
+  # ref: https://github.com/docker-mailserver/docker-mailserver/pull/3403#discussion_r1306282387
+  echo 'CRON=1' >/etc/default/spamassassin
+  sedfile -i -r 's/^\$INIT restart/supervisorctl restart amavis/g' /etc/spamassassin/sa-update-hooks.d/amavisd-new
+  mkdir /etc/spamassassin/kam/
+  curl --retry 5 --retry-all-errors -sSfLo /etc/spamassassin/kam/kam.sa-channels.mcgrail.com.key https://mcgrail.com/downloads/kam.sa-channels.mcgrail.com.key
+
+  # Postgrey: run directory and client whitelist
+  mkdir /var/run/postgrey
+  chown postgrey:postgrey /var/run/postgrey
+  curl --retry 5 --retry-all-errors -sSfLo /etc/postgrey/whitelist_clients https://raw.githubusercontent.com/schweikert/postgrey/master/postgrey_whitelist_clients
+
+  # Amavis: enable the `bypass` settings of the content filter mode
+  sedfile -i -r 's/#(@|   \\%)bypass/\1bypass/g' /etc/amavis/conf.d/15-content_filter_mode
+
+  # Users and groups
+  # add users clamav and amavis to each others group
+  adduser clamav amavis
+  adduser amavis clamav
+  # no syslog user in Debian compared to Ubuntu
+  adduser --system syslog
+  adduser vmail --system --uid 5000 --group
+
+  # Amavis: delete old quarantined virus mails (see `DMS_VIRUSMAILS_DELETE_DELAY`)
+  echo "0 4 * * * /usr/local/bin/virus-wiper" | crontab -
+
+  # postfix-mta-sts-daemon: run directory
+  mkdir /var/run/mta-sts
+  chown -R _mta-sts:root /var/run/mta-sts
+
+  # Postfix: remove invalid URL from SPF message (https://bugs.launchpad.net/spf-engine/+bug/1896912)
+  echo 'Reason_Message = Message {rejectdefer} due to: {spf}.' >>/etc/postfix-policyd-spf-python/policyd-spf.conf
+  : >/etc/aliases
+
+  # PAM reads this file for every cron job, and logs an error when it is missing
+  : >/etc/default/locale
+
+  # Fetchmail: start the daemon and provide its run directory
+  sedfile -i 's/START_DAEMON=no/START_DAEMON=yes/g' /etc/default/fetchmail
+  mkdir /var/run/fetchmail
+  chown fetchmail /var/run/fetchmail
+EOF
+
+# -----------------------------------------------
+# --- Logs --------------------------------------
+# -----------------------------------------------
+
+RUN <<EOF
+  set -e
+
+  # The logs of all services live in `/var/log/mail/`
+  ln -s  /var/log/mail/mail.log     /var/log/mail.log
+  ln -sf /var/log/mail/fail2ban.log /var/log/fail2ban.log
+
+  sedfile -i -r "/^#?compress/c\compress\ncopytruncate" /etc/logrotate.conf
+  mkdir /var/log/mail
+  sedfile -i -r 's|/var/log/mail|/var/log/mail/mail|g' /etc/rsyslog.conf
+  sedfile -i -r 's|;auth,authpriv.none|;mail.none;mail.error;auth,authpriv.none|g' /etc/rsyslog.conf
+  sedfile -i -r 's|LogFile /var/log/clamav/|LogFile /var/log/mail/|g' /etc/clamav/clamd.conf
+  sedfile -i -r 's|UpdateLogFile /var/log/clamav/|UpdateLogFile /var/log/mail/|g' /etc/clamav/freshclam.conf
+  sedfile -i -r 's|/var/log/clamav|/var/log/mail|g' /etc/logrotate.d/clamav-daemon
+  sedfile -i -r 's|invoke-rc.d.*|/usr/bin/supervisorctl signal hup clamav >/dev/null \|\| true|g' /etc/logrotate.d/clamav-daemon
+  sedfile -i -r 's|/var/log/clamav|/var/log/mail|g' /etc/logrotate.d/clamav-freshclam
+  sedfile -i -r '/postrotate/,/endscript/d' /etc/logrotate.d/clamav-freshclam
+  # `_setup_logrotate` configures the rotation of the mail log
+  sedfile -i '\|^/var/log/mail\.log$|d' /etc/logrotate.d/rsyslog
+  sedfile -i    's|^/var/log/fail2ban.log {$|/var/log/mail/fail2ban.log {|' /etc/logrotate.d/fail2ban
+  # prevent syslog warning about imklog permissions
+  sedfile -i -e 's/^module(load=\"imklog\")/#module(load=\"imklog\")/' /etc/rsyslog.conf
+  # Debian reloads rsyslog only with systemd, but we use `supervisord`
+  printf '\n%s\n' '/usr/bin/supervisorctl signal hup rsyslog >/dev/null' >>/usr/lib/rsyslog/rsyslog-rotate
+EOF
+
+# `pidproxy` (used for Postfix) checks only every 5 seconds whether its child exited, which outlasts `startsecs`:
+RUN sedfile -i 's/time.sleep(5)/time.sleep(0.2)/' /usr/lib/python3/dist-packages/supervisor/pidproxy.py
+
+# -----------------------------------------------
+# --- Configuration -----------------------------
+# -----------------------------------------------
+
+# `rootfs/` mirrors the filesystem of the container: every file is copied to the same path it has in the image (minus the `rootfs/` prefix).
+# It is copied after the `RUN` instructions above, which only modify files shipped by the packages.
+#
+# DMS owns the complete Dovecot config (the Dovecot step above removed the one packaged by Debian / Dovecot CE):
+# - `features/` holds the optional parts that are available. Startup copies the enabled ones to `features.d/`, which is empty until then.
+# - `dovecot.conf` includes `features.d/*.conf` first and `conf.d/*.conf` afterwards, so user supplied files in `conf.d/` can override the features.
+# - `masterdb` is the (empty) passdb of Dovecot master users, it is always included by `dovecot.conf`.
+COPY rootfs/etc/ /etc/
+RUN <<EOF
+  set -e
+  mkdir /etc/dovecot/conf.d /etc/dovecot/features.d
+  install --mode 640 --owner dovecot --group dovecot /dev/null /etc/dovecot/masterdb
+  chmod 0 /etc/cron.d/dovecot-purge.disabled
+  chmod 644 /etc/amavis/conf.d/*
+EOF
+
+# -----------------------------------------------
+# --- Scripts -----------------------------------
+# -----------------------------------------------
+
+# `rootfs/usr/local/bin/` holds the commands (in `PATH`), `rootfs/usr/local/lib/dms/` holds everything they and the startup sequence `source`.
+COPY --chmod=755 rootfs/usr/local/ /usr/local/
+
+# -----------------------------------------------
+# --- Image Configuration -----------------------
+# -----------------------------------------------
+
+ARG DMS_RELEASE=edge
+ARG VCS_REVISION=unknown
+
+WORKDIR /
+EXPOSE 25 587 143 465 993 110 995 4190
+ENTRYPOINT ["/usr/bin/dumb-init", "--"]
+CMD ["supervisord", "-c", "/etc/supervisor/supervisord.conf"]
+
+# These ENVs are referenced in the supervisor configs `rootfs/etc/supervisor/conf.d/dms-services.conf` (Postgrey, Fetchmail)
+# and `rootfs/etc/supervisor/conf.d/saslauth.conf` (SASLAuthd) and must be present when supervisord starts. Introduced by PR:
+# https://github.com/docker-mailserver/docker-mailserver/pull/676
+# The defaults of the Postgrey and Fetchmail ENVs are also set in `rootfs/usr/local/lib/dms/startup/variables-stack.sh`.
+ENV DMS_FETCHMAIL_POLL=300
+ENV DMS_POSTGREY_AUTO_WHITELIST_CLIENTS=5
+ENV DMS_POSTGREY_DELAY=300
+ENV DMS_POSTGREY_MAX_AGE=35
+ENV DMS_POSTGREY_TEXT="Delayed by Postgrey"
+ENV DMS_SASLAUTHD_MECH_OPTIONS=""
+
+# Add metadata to image:
+LABEL org.opencontainers.image.title="docker-mailserver"
+LABEL org.opencontainers.image.vendor="The Docker Mailserver Organization"
+LABEL org.opencontainers.image.authors="The Docker Mailserver Organization on GitHub"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.description="A production-ready fullstack but simple containerized mail server that uses only configuration files, no SQL database."
+LABEL org.opencontainers.image.url="https://github.com/docker-mailserver"
+LABEL org.opencontainers.image.documentation="https://github.com/docker-mailserver/docker-mailserver/blob/master/README.md"
+LABEL org.opencontainers.image.source="https://github.com/docker-mailserver/docker-mailserver"
+# ARG invalidates cache when it is used by a layer (implicitly affects RUN)
+# Thus to maximize cache, keep these lines last:
+LABEL org.opencontainers.image.revision=${VCS_REVISION}
+LABEL org.opencontainers.image.version=${DMS_RELEASE}
+ENV DMS_RELEASE=${DMS_RELEASE}

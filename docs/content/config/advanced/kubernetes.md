@@ -4,23 +4,34 @@ title: 'Advanced | Kubernetes'
 
 ## Introduction
 
-This article describes how to deploy `docker-mailserver` to Kubernetes. Please note that there is also a [Helm chart] available.
+This article describes how to deploy DMS to Kubernetes. We highly recommend everyone to use our community [DMS Helm chart][github-web::docker-mailserver-helm].
 
-!!! attention "Requirements"
+/// note | Requirements
 
-    We assume basic knowledge about Kubernetes from the reader. Moreover, we assume the reader to have a basic understanding of mail servers. Ideally, the reader has deployed `docker-mailserver` before in an easier setup with Docker (Compose).
+1. Basic knowledge about Kubernetes from the reader.
+2. A basic understanding of mail servers.
+3. Ideally, the reader has already deployed DMS before with a simpler setup (_`docker run` or Docker Compose_).
+///
 
-!!! warning "About Support for Kubernetes"
+/// warning | Limited Support
 
-    Please note that Kubernetes **is not** officially supported and we do not build images specifically designed for it. When opening an issue, please remember that only Docker & Docker Compose are officially supported.
+DMS **does not officially support Kubernetes**. This content is entirely community-supported. If you find errors, please open an issue and raise  a PR.
+///
 
-    This content is entirely community-supported. If you find errors, please open an issue and provide a PR.
+## Manually Writing Manifests
 
-## Manifests
+If using our Helm chart is not viable for you, here is some guidance to start with your own manifests.
 
-### Configuration
+<!-- This empty quote block is purely for a visual border -->
+////// quote |
 
-We want to provide the basic configuration in the form of environment variables with a `ConfigMap`. Note that this is just an example configuration; tune the `ConfigMap` to your needs.
+///// tab | `ConfigMap`
+
+Provide the basic configuration via environment variables with a `ConfigMap`.
+
+/// example
+
+Below is only an example configuration, adjust the `ConfigMap` to your own needs.
 
 ```yaml
 ---
@@ -33,32 +44,34 @@ metadata:
 immutable: false
 
 data:
-  TLS_LEVEL: modern
-  POSTSCREEN_ACTION: drop
-  OVERRIDE_HOSTNAME: mail.example.com
-  FAIL2BAN_BLOCKTYPE: drop
-  POSTMASTER_ADDRESS: postmaster@example.com
-  UPDATE_CHECK_INTERVAL: 10d
-  POSTFIX_INET_PROTOCOLS: ipv4
-  ONE_DIR: '1'
-  ENABLE_CLAMAV: '1'
-  ENABLE_POSTGREY: '0'
-  ENABLE_FAIL2BAN: '1'
-  AMAVIS_LOGLEVEL: '-1'
-  SPOOF_PROTECTION: '1'
-  MOVE_SPAM_TO_JUNK: '1'
-  ENABLE_UPDATE_CHECK: '1'
-  ENABLE_SPAMASSASSIN: '1'
-  SUPERVISOR_LOGLEVEL: warn
-  SPAMASSASSIN_SPAM_TO_INBOX: '1'
+  DMS_TLS_LEVEL: modern
+  DMS_POSTSCREEN_ACTION: drop
+  DMS_FQDN: mail.example.com
+  DMS_FAIL2BAN_BLOCKTYPE: drop
+  DMS_POSTMASTER_ADDRESS: postmaster@example.com
+  DMS_UPDATE_CHECK_INTERVAL: 10d
+  DMS_POSTFIX_INET_PROTOCOLS: ipv4
+  DMS_ENABLE_CLAMAV: '1'
+  DMS_ENABLE_POSTGREY: '0'
+  DMS_ENABLE_FAIL2BAN: '1'
+  DMS_SPOOF_PROTECTION: '1'
+  DMS_MOVE_SPAM_TO_JUNK: '1'
+  DMS_ENABLE_UPDATE_CHECK: '1'
+  DMS_SUPERVISOR_LOGLEVEL: warn
 
   # here, we provide an example for the SSL configuration
-  SSL_TYPE: manual
-  SSL_CERT_PATH: /secrets/ssl/rsa/tls.crt
-  SSL_KEY_PATH: /secrets/ssl/rsa/tls.key
+  DMS_SSL_TYPE: manual
+  DMS_SSL_CERT_PATH: /secrets/ssl/rsa/tls.crt
+  DMS_SSL_KEY_PATH: /secrets/ssl/rsa/tls.key
 ```
+///
 
-We can also make use of user-provided configuration files, e.g. `user-patches.sh`, `postfix-accounts.cf` and more, to adjust `docker-mailserver` to our likings. We encourage you to have a look at [Kustomize][kustomize] for creating `ConfigMap`s from multiple files, but for now, we will provide a simple, hand-written example. This example is absolutely minimal and only goes to show what can be done.
+You can also make use of user-provided configuration files (_e.g. `user-patches.sh`, `postfix-accounts.cf`, etc_), to customize DMS to your needs.
+
+//// details | Providing config files
+    type: example
+
+Here is a minimal example that supplies a `postfix-accounts.cf` file inline with two users:
 
 ```yaml
 ---
@@ -74,15 +87,27 @@ data:
     other@example.com|{SHA512-CRYPT}$6$someOtherHashValueHere
 ```
 
-!!! attention "Static Configuration"
+/// warning | Static Configuration
 
-    With the configuration shown above, you can **not** dynamically add accounts as the configuration file mounted into the mail server can not be written to.
+The inline `postfix-accounts.cf` config example above provides file content that is static. It is mounted as read-only at runtime, thus cannot support modifications.
 
-    Use persistent volumes for production deployments.
+For production deployments, use persistent volumes instead (via `PersistentVolumeClaim`). That will enable files like `postfix-account.cf` to add and remove accounts, while also persisting those changes externally from the container.
+///
+////
 
-### Persistence
+/// tip | Modularize your `ConfigMap`
 
-Thereafter, we need persistence for our data. Make sure you have a storage provisioner and that you choose the correct `storageClassName`.
+[Kustomize][kustomize] can be a useful tool as it supports creating a `ConfigMap` from multiple files.
+///
+/////
+
+//// tab | `PersistentVolumeClaim`
+
+To persist data externally from the DMS container, configure a `PersistentVolumeClaim` (PVC).
+
+Make sure you have a storage system (like Longhorn, Rook, etc.) and that you choose the correct `storageClassName` (according to your storage system).
+
+/// example
 
 ```yaml
 ---
@@ -100,12 +125,16 @@ spec:
     requests:
       storage: 25Gi
 ```
+///
+////
 
-### Service
+//// tab | `Service`
 
-A `Service` is required for getting the traffic to the pod itself. The service is somewhat crucial. Its configuration determines whether the original IP from the sender will be kept. [More about this further down below](#exposing-your-mail-server-to-the-outside-world).
+A [`Service`][k8s-docs::config::service] is required for getting the traffic to the pod itself. It configures a load balancer with the ports you'll need.
 
-The configuration you're seeing does keep the original IP, but you will not be able to scale this way. We have chosen to go this route in this case because we think most Kubernetes users will only want to have one instance.
+The configuration for a `Service` affects if the original IP from a connecting client is preserved (_this is important_). [More about this further down below](#exposing-your-mail-server-to-the-outside-world).
+
+/// example
 
 ```yaml
 ---
@@ -118,38 +147,90 @@ metadata:
     app: mailserver
 
 spec:
+  # `Local` is most likely required, otherwise every incoming request would be identified by the external IP,
+  # which will get banned by Fail2Ban when monitored services are not configured for PROXY protocol
+  externalTrafficPolicy: Local
   type: LoadBalancer
 
   selector:
     app: mailserver
 
   ports:
-    # Transfer
-    - name: transfer
+    # smtp
+    - name: smtp
       port: 25
-      targetPort: transfer
+      targetPort: smtp
       protocol: TCP
-    # ESMTP with implicit TLS
-    - name: esmtp-implicit
+    # submissions (ESMTP with implicit TLS)
+    - name: submissions
       port: 465
-      targetPort: esmtp-implicit
+      targetPort: submissions
       protocol: TCP
-    # ESMTP with explicit TLS (STARTTLS)
-    - name: esmtp-explicit
+    # submission (ESMTP with explicit TLS)
+    - name: submission
       port: 587
-      targetPort: esmtp-explicit
+      targetPort: submission
       protocol: TCP
-    # IMAPS with implicit TLS
-    - name: imap-implicit
+    # imaps (implicit TLS)
+    - name: imaps
       port: 993
-      targetPort: imap-implicit
+      targetPort: imaps
       protocol: TCP
+```
+///
+////
 
+//// tab | `Certificate`
+
+/// example | Using [`cert-manager`][cert-manager] to supply TLS certificates
+
+```yaml
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+
+metadata:
+  name: mail-tls-certificate-rsa
+
+spec:
+  secretName: mail-tls-certificate-rsa
+  isCA: false
+  privateKey:
+    algorithm: RSA
+    encoding: PKCS1
+    size: 2048
+  dnsNames: [mail.example.com]
+  issuerRef:
+    name: mail-issuer
+    kind: Issuer
 ```
 
-### Deployments
+The [TLS docs page][docs-tls] provides guidance when it comes to certificates and transport layer security.
+///
 
-Last but not least, the `Deployment` becomes the most complex component. It instructs Kubernetes how to run the `docker-mailserver` container and how to apply your `ConfigMaps`, persisted storage, etc. Additionally, we can set options to enforce runtime security here.
+/// tip | ECDSA + RSA (fallback)
+
+You could supply RSA certificates as fallback certificates instead, with ECDSA as the primary. DMS supports dual certificates via the ENV `DMS_SSL_ALT_CERT_PATH` and `DMS_SSL_ALT_KEY_PATH`.
+///
+
+/// warning | Always provide sensitive information via a `Secret`
+
+For storing OpenDKIM keys, TLS certificates, or any sort of sensitive data - you should be using `Secret`s.
+
+A `Secret` is similar to `ConfigMap`, it can be used and mounted as a volume as demonstrated in the [`Deployment` manifest][docs::k8s::config-deployment] tab.
+///
+////
+
+//// tab | `Deployment`
+
+The [`Deployment`][k8s-docs::config::deployment] config is the most complex component.
+
+- It instructs Kubernetes how to run the DMS container and how to apply your `ConfigMap`s, persisted storage, etc.
+- Additional options can be set to enforce runtime security.
+
+/// details
+    type: example
+    open: True
 
 ```yaml
 ---
@@ -163,10 +244,9 @@ metadata:
     ignore-check.kube-linter.io/run-as-non-root: >-
       'mailserver' needs to run as root
     ignore-check.kube-linter.io/privileged-ports: >-
-      'mailserver' needs privilegdes ports
+      'mailserver' needs privileged ports
     ignore-check.kube-linter.io/no-read-only-root-fs: >-
-      There are too many files written to make The
-      root FS read-only
+      There are too many files written to make the root FS read-only
 
 spec:
   replicas: 1
@@ -183,14 +263,18 @@ spec:
         container.apparmor.security.beta.kubernetes.io/mailserver: runtime/default
 
     spec:
-      hostname: mail
+      # Otherwise a `Service` called `relay` would set `RELAY_PORT`, an old ENV name with which DMS refuses to start:
+      enableServiceLinks: false
       containers:
         - name: mailserver
-          image: docker.io/mailserver/docker-mailserver:latest
+          image: ghcr.io/docker-mailserver/docker-mailserver:latest
           imagePullPolicy: IfNotPresent
 
           securityContext:
-            allowPrivilegeEscalation: false
+            # `allowPrivilegeEscalation: true` is required to support SGID via the `postdrop`
+            # executable in `/var/mail-state` for Postfix (maildrop + public dirs):
+            # https://github.com/docker-mailserver/docker-mailserver/pull/3625
+            allowPrivilegeEscalation: true
             readOnlyRootFilesystem: false
             runAsUser: 0
             runAsGroup: 0
@@ -198,28 +282,29 @@ spec:
             privileged: false
             capabilities:
               add:
-                # file permission capabilities
+                # file permission
                 - CHOWN
                 - FOWNER
                 - MKNOD
                 - SETGID
                 - SETUID
                 - DAC_OVERRIDE
-                # network capabilities
+                # network
                 - NET_ADMIN  # needed for F2B
                 - NET_RAW    # needed for F2B
                 - NET_BIND_SERVICE
-                # miscellaneous  capabilities
+                # miscellaneous
                 - SYS_CHROOT
+                - MAC_OVERRIDE
                 - KILL
               drop: [ALL]
             seccompProfile:
               type: RuntimeDefault
 
-          # You want to tune this to your needs. If you disable ClamAV,
-          #   you can use less RAM and CPU. This becomes important in
-          #   case you're low on resources and Kubernetes refuses to
-          #   schedule new pods.
+          # Tune this to your needs.
+          # If you disable ClamAV, you can use less RAM and CPU.
+          # This becomes important in case you're low on resources
+          # and Kubernetes refuses to schedule new pods.
           resources:
             limits:
               memory: 4Gi
@@ -253,21 +338,16 @@ spec:
               mountPath: /secrets/ssl/rsa/
               readOnly: true
 
-            # other
-            - name: tmp-files
-              mountPath: /tmp
-              readOnly: false
-
           ports:
-            - name: transfer
+            - name: smtp
               containerPort: 25
               protocol: TCP
-            - name: esmtp-implicit
+            - name: submissions
               containerPort: 465
               protocol: TCP
-            - name: esmtp-explicit
+            - name: submission
               containerPort: 587
-            - name: imap-implicit
+            - name: imaps
               containerPort: 993
               protocol: TCP
 
@@ -297,58 +377,47 @@ spec:
                 path: tls.key
               - key: tls.crt
                 path: tls.crt
-
-        # other
-        - name: tmp-files
-          emptyDir: {}
 ```
+///
+////
+//////
 
-### Certificates - An Example
+## Exposing your Mail Server to the Outside World
 
-In this example, we use [`cert-manager`][cert-manager] to supply RSA certificates. You can also supply RSA certificates as fallback certificates, which `docker-mailserver` supports out of the box with `SSL_ALT_CERT_PATH` and `SSL_ALT_KEY_PATH`, and provide ECDSA as the proper certificates.
+The more difficult part with Kubernetes is to expose a deployed DMS instance to the outside world.
 
-```yaml
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
+The major problem with exposing DMS to the outside world in Kubernetes is to [preserve the real client IP][k8s-docs::service-source-ip]. The real client IP is required by DMS for performing IP-based DNS and spam checks.
 
-metadata:
-  name: mail-tls-certificate-rsa
+Kubernetes provides multiple ways to address this; each has its upsides and downsides.
 
-spec:
-  secretName: mail-tls-certificate-rsa
-  isCA: false
-  privateKey:
-    algorithm: RSA
-    encoding: PKCS1
-    size: 2048
-  dnsNames: [mail.example.com]
-  issuerRef:
-    name: mail-issuer
-    kind: Issuer
-```
+<!-- This empty quote block is purely for a visual border -->
+/////// quote |
 
-!!! attention
+///// tab | Configure IP Manually
 
-    You will need to have [`cert-manager`][cert-manager] configured. Especially the issue will need to be configured. Since we do not know how you want or need your certificates to be supplied, we do not provide more configuration here. The documentation for [`cert-manager`][cert-manager] is excellent.
+/// details | Advantages / Disadvantages
+    type: abstract
+    open: True
 
-### Sensitive Data
+- [x] Simple
+- [ ] Requires the node to have a dedicated, publicly routable IP address
+- [ ] Limited to a single node (_associated to the dedicated IP address_)
+- [ ] Your deployment requires an explicit IP in your configuration (_or an entire Load Balancer_).
+///
 
-!!! attention "Sensitive Data"
+/// info | Requirements
 
-    For storing OpenDKIM keys, TLS certificates or any sort of sensitive data, you should be using `Secret`s. You can mount secrets like `ConfigMap`s and use them the same way.
+1. You can dedicate a **publicly routable IP** address for the DMS configured `Service`.
+2. A dedicated IP is required to allow your mail server to have matching `A` and `PTR` records (_which other mail servers will use to verify trust when they receive mail sent from your DMS instance_).
+///
 
-The [TLS docs page][docs-tls] provides guidance when it comes to certificates and transport layer security. Always provide sensitive information vai `Secrets`.
+//// example
 
-## Exposing your Mail-Server to the Outside World
+Assign the DMS `Service` an external IP directly, or delegate an LB to assign the IP on your behalf.
 
-The more difficult part with Kubernetes is to expose a deployed `docker-mailserver` to the outside world. Kubernetes provides multiple ways for doing that; each has downsides and complexity. The major problem with exposing `docker-mailserver` to outside world in Kubernetes is to [preserve the real client IP][Kubernetes-service-source-ip]. The real client IP is required by `docker-mailserver` for performing IP-based SPF checks and spam checks. If you do not require SPF checks for incoming mails, you may disable them in your [Postfix configuration][docs-postfix] by dropping the line that states: `check_policy_service unix:private/policyd-spf`.
+/// tab | External-IP Service
 
-The easiest approach was covered above, using `#!yaml externalTrafficPolicy: Local`, which disables the service proxy, but makes the service local as well (which does not scale). This approach only works when you are given the correct (that is, a public and routable) IP address by a load balancer (like MetalLB). In this sense, the approach above is similar to the next example below. We want to provide you with a few alternatives too. **But** we also want to communicate the idea of another simple method: you could use a load-balancer without an external IP and DNAT the network traffic to the mail-server. After all, this does not interfere with SPF checks because it keeps the origin IP address. If no dedicated external IP address is available, you could try the latter approach, if one is available, use the former.
-
-### External IPs Service
-
-The simplest way is to expose `docker-mailserver` as a [Service][Kubernetes-network-service] with [external IPs][Kubernetes-network-external-ip]. This is very similar to the approach taken above. Here, an external IP is given to the service directly by you. With the approach above, you tell your load-balancer to do this.
+The DMS `Service` is configured with an "[external IP][k8s-docs::network-external-ip]" manually. Append your externally reachable IP address to `spec.externalIPs`.
 
 ```yaml
 ---
@@ -370,29 +439,75 @@ spec:
     # ...
 
   externalIPs:
-    - 80.11.12.10
+    - 10.20.30.40
 ```
+///
 
-This approach
+/// tab | Load-Balancer
 
-- does not preserve the real client IP, so SPF check of incoming mail will fail.
-- requires you to specify the exposed IPs explicitly.
-
-### Proxy port to Service
-
-The [proxy pod][Kubernetes-proxy-service] helps to avoid the necessity of specifying external IPs explicitly. This comes at the cost of complexity; you must deploy a proxy pod on each [Node][Kubernetes-nodes] you want to expose `docker-mailserver` on.
-
-This approach
-
-- does not preserve the real client IP, so SPF check of incoming mail will fail.
-
-### Bind to concrete Node and use host network
-
-One way to preserve the real client IP is to use `hostPort` and `hostNetwork: true`. This comes at the cost of availability; you can reach `docker-mailserver` from the outside world only via IPs of [Node][Kubernetes-nodes] where `docker-mailserver` is deployed.
+The config differs depending on your choice of load balancer. This example uses [MetalLB][metallb-web].
 
 ```yaml
 ---
-apiVersion: extensions/v1beta1
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: mailserver
+  labels:
+    app: mailserver
+  annotations:
+    metallb.universe.tf/address-pool: mailserver
+
+# ...
+
+---
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+
+metadata:
+  name: mailserver
+  namespace: metallb-system
+
+spec:
+  addresses: [ <YOUR PUBLIC DEDICATED IP IN CIDR NOTATION> ]
+  autoAssign: true
+
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+
+metadata:
+  name: mailserver
+  namespace: metallb-system
+
+spec:
+  ipAddressPools: [ mailserver ]
+```
+///
+////
+/////
+
+//// tab | Host network
+
+/// details | Advantages / Disadvantages
+    type: abstract
+    open: True
+
+- [x] Simple
+- [ ] Requires the node to have a dedicated, publicly routable IP address
+- [ ] Limited to a single node (_associated to the dedicated IP address_)
+- [ ] It is not possible to access DMS via other cluster nodes, only via the node that DMS was deployed on
+- [ ] Every port within the container is exposed on the host side
+///
+
+/// example
+
+Using `hostPort` and `hostNetwork: true` is a similar approach to [`network_mode: host` with Docker Compose][docker-docs::compose::network_mode].
+
+```yaml
+---
+apiVersion: apps/v1
 kind: Deployment
 
 metadata:
@@ -401,7 +516,6 @@ metadata:
 # ...
     spec:
       hostNetwork: true
-
     # ...
       containers:
         # ...
@@ -409,27 +523,144 @@ metadata:
             - name: smtp
               containerPort: 25
               hostPort: 25
-            - name: smtp-auth
+            - name: submissions
+              containerPort: 465
+              hostPort: 465
+            - name: submission
               containerPort: 587
               hostPort: 587
-            - name: imap-secure
+            - name: imaps
               containerPort: 993
               hostPort: 993
-        #  ...
+```
+///
+////
+
+////// tab | Using the PROXY Protocol
+
+/// details | Advantages / Disadvantages
+    type: abstract
+    open: True
+
+- [x] Preserves the origin IP address of clients (_which is crucial for DNS related checks_)
+- [x] Aligns with a best practice for Kubernetes by using a dedicated ingress, routing external traffic to the k8s cluster (_with the benefits of flexible routing rules_)
+- [x] Avoids the restraint of a single [node][k8s-docs::nodes] (_as a workaround to preserve the original client IP_)
+- [ ] Introduces complexity by requiring:
+    - A reverse-proxy / ingress controller (_potentially extra setup_)
+    - Kubernetes manifest changes for the DMS configured `Service`
+    - DMS configuration changes for Postfix and Dovecot
+- [ ] To keep support for direct connections to DMS services internally within cluster, service ports must be "duplicated" to offer an alternative port for connections using PROXY protocol
+- [ ] Custom Fail2Ban required: Because the traffic to DMS is now coming from the proxy, banning the origin IP address will have no effect; you'll need to implement a [custom solution for your setup][github-web::docker-mailserver::proxy-protocol-fail2ban].
+///
+
+/// details | What is the PROXY protocol?
+    type: question
+
+PROXY protocol is a network protocol for preserving a client’s IP address when the client’s TCP connection passes through a proxy.
+
+It is a common feature supported among reverse-proxy services (_NGINX, HAProxy, Traefik_), which you may already have handling ingress traffic for your cluster.
+
+```mermaid
+flowchart LR
+    A(External Mail Server) -->|Incoming connection| B
+    subgraph cluster
+    B("Ingress Acting as a Proxy") -->|PROXY protocol connection| C(DMS)
+    end
 ```
 
-With this approach,
+For more information on the PROXY protocol, refer to [our dedicated docs page][docs-mailserver-behind-proxy] on the topic.
+///
 
-- it is not possible to access `docker-mailserver` via other cluster Nodes, only via the Node `docker-mailserver` was deployed at.
-- every Port within the Container is exposed on the Host side.
+///// details | Configure the Ingress Controller
+    type: example
+    open: True
 
-### Proxy Port to Service via PROXY Protocol
+//// tab | Traefik
 
-This way is ideologically the same as [using a proxy pod](#proxy-port-to-service), but instead of a separate proxy pod, you configure your ingress to proxy TCP traffic to the `docker-mailserver` pod using the PROXY protocol, which preserves the real client IP.
+On Traefik's side, the configuration is very simple.
 
-#### Configure your Ingress
+- Create an entrypoint for each port that you want to expose (_probably 25, 465, 587 and 993_).
+- Each entrypoint should configure an [`IngressRouteTCP`][traefik-docs::k8s::ingress-route-tcp] that routes to the equivalent internal DMS `Service` port which supports PROXY protocol connections.
 
-With an [NGINX ingress controller][Kubernetes-nginx], set `externalTrafficPolicy: Local` for its service, and add the following to the TCP services config map (as described [here][Kubernetes-nginx-expose]):
+The below snippet demonstrates an example for two entrypoints, `submissions` (port 465) and `imaps` (port 993).
+
+```yaml
+---
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: mailserver
+
+spec:
+  # This an optimization to get rid of additional routing steps.
+  # Previously "type: LoadBalancer"
+  type: ClusterIP
+
+---
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransportTCP
+
+# This must be in the same namespace as each `IngressRouteTCP` that refers to it
+metadata:
+  name: proxy-protocol
+
+spec:
+  proxyProtocol:
+    version: 2
+
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+
+metadata:
+  name: smtp
+
+spec:
+  entryPoints: [ submissions ]
+  routes:
+    - match: HostSNI(`*`)
+      services:
+        - name: mailserver
+          namespace: mail
+          port: subs-proxy # note the 15 character limit here
+          serversTransport: proxy-protocol
+
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+
+metadata:
+  name: imaps
+
+spec:
+  entryPoints: [ imaps ]
+  routes:
+    - match: HostSNI(`*`)
+      services:
+        - name: mailserver
+          namespace: mail
+          port: imaps-proxy
+          serversTransport: proxy-protocol
+```
+
+/// note | Traefik version
+
+[`ServersTransportTCP`][traefik-docs::k8s::servers-transport-tcp] supports `proxyProtocol` since Traefik 3.5.2 and needs the CRDs of that version or newer. With an older version, omit it and replace `serversTransport: proxy-protocol` of each service with `proxyProtocol.version: 2` (_deprecated, but still works in Traefik v3_).
+///
+
+/// info | `*-proxy` port name suffix
+
+The `IngressRouteTCP` example configs above reference ports with a `*-proxy` suffix.
+
+- These port variants will be defined in the [`Deployment` manifest][docs::k8s::config-deployment], and are scoped to the `mailserver` service (via `spec.routes.services.name`).
+- The suffix is used to distinguish that these ports are only compatible with connections using the PROXY protocol, which is what your ingress controller should be managing for you by adding the correct PROXY protocol headers to TCP connections it routes to DMS.
+///
+////
+
+/// tab | NGINX
+
+With an [NGINX ingress controller][k8s-docs::nginx], add the following to the TCP services config map (_as described [here][k8s-docs::nginx-expose]_):
 
 ```yaml
 25:  "mailserver/mailserver:25::PROXY"
@@ -437,83 +668,187 @@ With an [NGINX ingress controller][Kubernetes-nginx], set `externalTrafficPolicy
 587: "mailserver/mailserver:587::PROXY"
 993: "mailserver/mailserver:993::PROXY"
 ```
+///
+/////
 
-!!! help "HAProxy"
-    With [HAProxy][dockerhub-haproxy], the configuration should look similar to the above. If you know what it actually looks like, add an example here. :smiley:
+///// details | Adjust DMS config for Dovecot + Postfix
+    type: example
+    open: True
 
-#### Configure the Mailserver
+/// details | Only ingress should connect to DMS with PROXY protocol
+    type: warning
 
-Then, configure both [Postfix][docs-postfix] and [Dovecot][docs-dovecot] to expect the PROXY protocol:
+While Dovecot will restrict connections via PROXY protocol to only clients trusted configured via `haproxy_trusted_networks`, Postfix does not have an equivalent setting. Public clients should always route through ingress to establish a PROXY protocol connection.
 
-??? example "HAProxy Example"
+You are responsible for properly managing traffic inside your cluster and to **ensure that only trustworthy entities** can connect to the designated PROXY protocol ports.
 
-    ```yaml
-    kind: ConfigMap
-    apiVersion: v1
-    metadata:
-      name: mailserver.config
-      labels:
-        app: mailserver
-    data:
-      postfix-main.cf: |
-        postscreen_upstream_proxy_protocol = haproxy
-      postfix-master.cf: |
-        smtp/inet/postscreen_upstream_proxy_protocol=haproxy
-        submission/inet/smtpd_upstream_proxy_protocol=haproxy
-        smtps/inet/smtpd_upstream_proxy_protocol=haproxy
-      dovecot.cf: |
-        # Assuming your ingress controller is bound to 10.0.0.0/8
-        haproxy_trusted_networks = 10.0.0.0/8, 127.0.0.0/8
-        service imap-login {
-          inet_listener imap {
-            haproxy = yes
-          }
-          inet_listener imaps {
-            haproxy = yes
-          }
-        }
-    # ...
-    ---
+With Kubernetes, this is usually the task of the CNI (_container network interface_).
+///
 
-    kind: Deployment
-    apiVersion: extensions/v1beta1
-    metadata:
-      name: mailserver
+/// tip | Advised approach
+
+The _"Separate PROXY protocol ports"_ tab below introduces a little more complexity, but provides better compatibility for internal connections to DMS.
+///
+
+//// tab | Only accept connections with PROXY protocol
+
+/// warning | Connections to DMS within the internal cluster will be rejected
+
+The services for these ports can only enable PROXY protocol support by mandating the protocol on all connections for these ports.
+
+This can be problematic when you also need to support internal cluster traffic directly to DMS (_instead of routing indirectly through the ingress controller_).
+///
+
+Here is an example configuration for [Postfix][docs-postfix], [Dovecot][docs-dovecot], and the required adjustments for the [`Deployment` manifest][docs::k8s::config-deployment]. The port names are adjusted here only to convey the additional context described earlier.
+
+```yaml
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: mailserver-extra-config
+  labels:
+    app: mailserver
+data:
+  postfix-main.cf: |
+    postscreen_upstream_proxy_protocol = haproxy
+  postfix-master.cf: |
+    smtp/inet/postscreen_upstream_proxy_protocol=haproxy
+    submission/inet/smtpd_upstream_proxy_protocol=haproxy
+    submissions/inet/smtpd_upstream_proxy_protocol=haproxy
+  dovecot.cf: |
+    haproxy_trusted_networks = <YOUR POD CIDR>
+    service imap-login {
+      inet_listener imap {
+        haproxy = yes
+      }
+      inet_listener imaps {
+        haproxy = yes
+      }
+    }
+# ...
+
+---
+kind: Deployment
+apiVersion: apps/v1
+metadata:
+  name: mailserver
+spec:
+  template:
     spec:
-      template:
-        spec:
-          containers:
-            - name: docker-mailserver
-              volumeMounts:
-                - name: config
-                  subPath: postfix-main.cf
-                  mountPath: /tmp/docker-mailserver/postfix-main.cf
-                  readOnly: true
-                - name: config
-                  subPath: postfix-master.cf
-                  mountPath: /tmp/docker-mailserver/postfix-master.cf
-                  readOnly: true
-                - name: config
-                  subPath: dovecot.cf
-                  mountPath: /tmp/docker-mailserver/dovecot.cf
-                  readOnly: true
-    ```
+      containers:
+        - name: docker-mailserver
+          # ...
+          ports:
+            - name: smtp-proxy
+              containerPort: 25
+              protocol: TCP
+            - name: imap-proxy
+              containerPort: 143
+              protocol: TCP
+            - name: subs-proxy
+              containerPort: 465
+              protocol: TCP
+            - name: sub-proxy
+              containerPort: 587
+              protocol: TCP
+            - name: imaps-proxy
+              containerPort: 993
+              protocol: TCP
+          # ...
+          volumeMounts:
+            - name: config
+              subPath: postfix-main.cf
+              mountPath: /tmp/docker-mailserver/postfix-main.cf
+              readOnly: true
+            - name: config
+              subPath: postfix-master.cf
+              mountPath: /tmp/docker-mailserver/postfix-master.cf
+              readOnly: true
+            - name: config
+              subPath: dovecot.cf
+              mountPath: /tmp/docker-mailserver/dovecot.cf
+              readOnly: true
+```
+////
 
-With this approach,
+//// tab | Separate PROXY protocol ports for ingress
 
-- it is not possible to access `docker-mailserver` via cluster-DNS, as the PROXY protocol is required for incoming connections.
+/// info
 
-[Helm chart]: https://github.com/docker-mailserver/docker-mailserver-helm
-[kustomize]: https://kustomize.io/
-[cert-manager]: https://cert-manager.io/docs/
+Supporting internal cluster connections to DMS without using PROXY protocol requires both Postfix and Dovecot to be configured with alternative ports for each service port (_which only differ by enforcing PROXY protocol connections_).
+
+- The ingress controller will route public connections to the internal alternative ports for DMS (`*-proxy` variants).
+- Internal cluster connections will instead use the original ports configured for the DMS container directly (_which are private to the cluster network_).
+///
+
+Set [`DMS_PROXY_PROTOCOL_TRUSTED_NETWORKS`][docs-env::proxy-protocol] to add these ports (_no config overrides are needed_). Each one has the number of the original port incremented by `10000`, except for port 25 (`12525`):
+
+```yaml
+env:
+  - name: DMS_PROXY_PROTOCOL_TRUSTED_NETWORKS
+    value: <YOUR POD CIDR>
+  # Only uncomment this without the `NET_ADMIN` capability. You then have to restrict access to the
+  # ports 12525, 10587 and 10465 to your ingress controller (e.g. with a `NetworkPolicy`):
+  # - name: DMS_PROXY_PROTOCOL_FIREWALL
+  #   value: "0"
+```
+
+/// danger | Restrict access to these ports
+
+Any client that can connect to port 12525 and is not blocked can claim another IP address. This can make DMS an open relay.
+///
+
+Update the [`Deployment` manifest][docs::k8s::config-deployment] `ports` section by appending these new ports:
+
+```yaml
+- name: smtp-proxy
+  # not 10025 in this example due to a possible clash with Amavis
+  containerPort: 12525
+  protocol: TCP
+- name: imap-proxy
+  containerPort: 10143
+  protocol: TCP
+- name: subs-proxy
+  containerPort: 10465
+  protocol: TCP
+- name: sub-proxy
+  containerPort: 10587
+  protocol: TCP
+- name: imaps-proxy
+  containerPort: 10993
+  protocol: TCP
+```
+
+/// note
+
+POP3 and ManageSieve get such ports too when they are enabled, see [the full list][docs-env::proxy-protocol].
+///
+////
+/////
+//////
+///////
+
+[docs::k8s::config-deployment]: #deployment
+[docs-env::proxy-protocol]: ../environment.md#dms_proxy_protocol_trusted_networks
 [docs-tls]: ../security/ssl.md
 [docs-dovecot]: ./override-defaults/dovecot.md
 [docs-postfix]: ./override-defaults/postfix.md
-[dockerhub-haproxy]: https://hub.docker.com/_/haproxy
-[Kubernetes-nginx]: https://kubernetes.github.io/ingress-nginx
-[Kubernetes-nginx-expose]: https://kubernetes.github.io/ingress-nginx/user-guide/exposing-tcp-udp-services
-[Kubernetes-network-service]: https://kubernetes.io/docs/concepts/services-networking/service
-[Kubernetes-network-external-ip]: https://kubernetes.io/docs/concepts/services-networking/service/#external-ips
-[Kubernetes-nodes]: https://kubernetes.io/docs/concepts/architecture/nodes
-[Kubernetes-proxy-service]: https://github.com/kubernetes/contrib/tree/master/for-demos/proxy-to-service
-[Kubernetes-service-source-ip]: https://kubernetes.io/docs/tutorials/services/source-ip
+[docs-mailserver-behind-proxy]: ../../examples/tutorials/mailserver-behind-proxy.md
+
+[github-web::docker-mailserver-helm]: https://github.com/docker-mailserver/docker-mailserver-helm
+[docker-docs::compose::network_mode]: https://docs.docker.com/reference/compose-file/container-spec/#network_mode
+[kustomize]: https://kustomize.io/
+[cert-manager]: https://cert-manager.io/docs/
+[metallb-web]: https://metallb.io/
+
+[k8s-docs::config::service]: https://kubernetes.io/docs/concepts/services-networking/service/
+[k8s-docs::config::deployment]: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#creating-a-deployment
+[k8s-docs::nodes]: https://kubernetes.io/docs/concepts/architecture/nodes/
+[k8s-docs::nginx]: https://kubernetes.github.io/ingress-nginx/
+[k8s-docs::nginx-expose]: https://kubernetes.github.io/ingress-nginx/user-guide/exposing-tcp-udp-services/
+[k8s-docs::service-source-ip]: https://kubernetes.io/docs/tutorials/services/source-ip/
+[k8s-docs::network-external-ip]: https://kubernetes.io/docs/concepts/services-networking/service/#external-ips
+
+[traefik-docs::k8s::ingress-route-tcp]: https://doc.traefik.io/traefik/reference/routing-configuration/kubernetes/crd/tcp/ingressroutetcp/
+[traefik-docs::k8s::servers-transport-tcp]: https://doc.traefik.io/traefik/reference/routing-configuration/kubernetes/crd/tcp/serverstransporttcp/
+[github-web::docker-mailserver::proxy-protocol-fail2ban]: https://github.com/docker-mailserver/docker-mailserver/issues/1761#issuecomment-2016879319

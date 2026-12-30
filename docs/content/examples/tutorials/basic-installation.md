@@ -4,17 +4,16 @@ title: 'Tutorials | Basic Installation'
 
 ## A Basic Example With Relevant Environmental Variables
 
-This example provides you only with a basic example of what a minimal setup could look like. We **strongly recommend** that you go through the configuration file yourself and adjust everything to your needs. The default [docker-compose.yml](https://github.com/docker-mailserver/docker-mailserver/blob/master/docker-compose.yml) can be used for the purpose out-of-the-box, see the [_Usage_ chapter](../../usage.md).
+This example provides you only with a basic example of what a minimal setup could look like. We **strongly recommend** that you go through the [environment variables][docs-environment] yourself and adjust everything to your needs. The default [compose.yaml](https://github.com/docker-mailserver/docker-mailserver/blob/master/compose.yaml) can be used for the purpose once you set [`DMS_SSL_TYPE`][docs-env::ssl-type] in it, see the [_Usage_ chapter](../../usage.md).
 
 ``` YAML
 services:
   mailserver:
-    image: docker.io/mailserver/docker-mailserver:latest
+    image: ghcr.io/docker-mailserver/docker-mailserver:latest
     container_name: mailserver
-    # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
-    hostname: mail.example.com
     ports:
       - "25:25"
+      - "465:465"
       - "587:587"
       - "993:993"
     volumes:
@@ -22,13 +21,14 @@ services:
       - ./docker-data/dms/mail-state/:/var/mail-state/
       - ./docker-data/dms/mail-logs/:/var/log/mail/
       - ./docker-data/dms/config/:/tmp/docker-mailserver/
+      - /etc/letsencrypt/:/etc/letsencrypt/:ro
       - /etc/localtime:/etc/localtime:ro
     environment:
-      - ENABLE_SPAMASSASSIN=1
-      - SPAMASSASSIN_SPAM_TO_INBOX=1
-      - ENABLE_CLAMAV=1
-      - ENABLE_FAIL2BAN=1
-      - ENABLE_POSTGREY=1
+      # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
+      - DMS_FQDN=mail.example.com
+      - DMS_SSL_TYPE=letsencrypt
+      - DMS_ENABLE_CLAMAV=1
+      - DMS_ENABLE_FAIL2BAN=1
     cap_add:
       - NET_ADMIN # For Fail2Ban to work
     restart: always
@@ -41,12 +41,11 @@ services:
 ``` YAML
 services:
   mailserver:
-    image: docker.io/mailserver/docker-mailserver:latest
+    image: ghcr.io/docker-mailserver/docker-mailserver:latest
     container_name: mailserver
-    # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
-    hostname: mail.example.com
     ports:
       - "25:25"
+      - "465:465"
       - "587:587"
       - "993:993"
     volumes:
@@ -54,124 +53,128 @@ services:
       - ./docker-data/dms/mail-state/:/var/mail-state/
       - ./docker-data/dms/mail-logs/:/var/log/mail/
       - ./docker-data/dms/config/:/tmp/docker-mailserver/
+      - /etc/letsencrypt/:/etc/letsencrypt/:ro
       - /etc/localtime:/etc/localtime:ro
     environment:
-      - ENABLE_SPAMASSASSIN=1
-      - SPAMASSASSIN_SPAM_TO_INBOX=1
-      - ENABLE_CLAMAV=1
-      - ENABLE_FAIL2BAN=1
-      - ENABLE_POSTGREY=1
-      - ACCOUNT_PROVISIONER=LDAP
-      - LDAP_SERVER_HOST=ldap # your ldap container/IP/ServerName
-      - LDAP_SEARCH_BASE=ou=people,dc=localhost,dc=localdomain
-      - LDAP_BIND_DN=cn=admin,dc=localhost,dc=localdomain
-      - LDAP_BIND_PW=admin
-      - LDAP_QUERY_FILTER_USER=(&(mail=%s)(mailEnabled=TRUE))
-      - LDAP_QUERY_FILTER_GROUP=(&(mailGroupMember=%s)(mailEnabled=TRUE))
-      - LDAP_QUERY_FILTER_ALIAS=(|(&(mailAlias=%s)(objectClass=PostfixBookMailForward))(&(mailAlias=%s)(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE)))
-      - LDAP_QUERY_FILTER_DOMAIN=(|(&(mail=*@%s)(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE))(&(mailGroupMember=*@%s)(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE))(&(mailalias=*@%s)(objectClass=PostfixBookMailForward)))
-      - DOVECOT_PASS_FILTER=(&(objectClass=PostfixBookMailAccount)(uniqueIdentifier=%n))
-      - DOVECOT_USER_FILTER=(&(objectClass=PostfixBookMailAccount)(uniqueIdentifier=%n))
-      - ENABLE_SASLAUTHD=1
-      - SASLAUTHD_MECHANISMS=ldap
-      - SASLAUTHD_LDAP_SERVER=ldap
-      - SASLAUTHD_LDAP_BIND_DN=cn=admin,dc=localhost,dc=localdomain
-      - SASLAUTHD_LDAP_PASSWORD=admin
-      - SASLAUTHD_LDAP_SEARCH_BASE=ou=people,dc=localhost,dc=localdomain
-      - SASLAUTHD_LDAP_FILTER=(&(objectClass=PostfixBookMailAccount)(uniqueIdentifier=%U))
-      - POSTMASTER_ADDRESS=postmaster@localhost.localdomain
-    cap_add:
-      - NET_ADMIN # For Fail2Ban to work
+      # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
+      - DMS_FQDN=mail.example.com
+      - DMS_SSL_TYPE=letsencrypt
+      - DMS_ACCOUNT_PROVISIONER=LDAP
+      - DMS_LDAP_SERVER_HOST=ldap://ldap # your ldap container/IP/ServerName
+      - DMS_LDAP_SEARCH_BASE=ou=people,dc=localhost,dc=localdomain
+      - DMS_LDAP_BIND_DN=cn=admin,dc=localhost,dc=localdomain
+      - DMS_LDAP_BIND_PW=admin
+      - DMS_POSTFIX_USERS_QUERY_FILTER=(&(mail=%s)(mailEnabled=TRUE))
+      - DMS_POSTFIX_GROUPS_QUERY_FILTER=(&(mailGroupMember=%s)(mailEnabled=TRUE))
+      - DMS_POSTFIX_ALIASES_QUERY_FILTER=(|(&(mailAlias=%s)(objectClass=PostfixBookMailForward))(&(mailAlias=%s)(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE)))
+      # Allows users to send from their own address, their aliases and their groups:
+      - DMS_POSTFIX_SENDERS_QUERY_FILTER=(|(&(|(mail=%s)(mailAlias=%s)(mailGroupMember=%s))(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE))(&(mailAlias=%s)(objectClass=PostfixBookMailForward)))
+      - DMS_POSTFIX_DOMAINS_QUERY_FILTER=(|(&(mail=*@%s)(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE))(&(mailGroupMember=*@%s)(objectClass=PostfixBookMailAccount)(mailEnabled=TRUE))(&(mailalias=*@%s)(objectClass=PostfixBookMailForward)))
+      - DMS_DOVECOT_PASSDB_LDAP_FILTER=(&(objectClass=PostfixBookMailAccount)(uid=%{user | username}))
+      - DMS_DOVECOT_USERDB_LDAP_FILTER=(&(objectClass=PostfixBookMailAccount)(uid=%{user | username}))
+      - DMS_POSTMASTER_ADDRESS=postmaster@localhost.localdomain
     restart: always
 ```
 
-## A Detailed Example
+## Using DMS as a local mail relay for containers
 
-!!! note
+/// info
 
-    This is a community contributed guide. Please let us know via a Github Issue if you're having any difficulty following the guide so that we can update it.
+This was originally a community contributed guide. Please let us know via a Github Issue if you're having any difficulty following the guide so that we can update it.
+///
 
-This guide is focused on only using [SMTP ports (not POP3 and IMAP)][docs-ports] with the intent to send received mail to another MTA service such as _Gmail_. It is not intended to have a MUA client (_eg: Thunderbird_) to retrieve mail directly from `docker-mailserver` via POP3/IMAP.
+This guide is focused on only using [SMTP ports (not POP3 and IMAP)][docs-ports] with the intent to relay mail received from another service to an external email address (eg: `user@gmail.com`). It is not intended for mailbox storage of real users.
 
-In this setup `docker-mailserver` is not intended to receive email externally, so no anti-spam or anti-virus software is needed, making the service lighter to run.
+In this setup DMS is not intended to receive email from the outside world, so no anti-spam or anti-virus software is needed, making the service lighter to run.
 
-!!! warning "Open Relays"
+/// tip | `setup`
 
-    Adding the docker network's gateway to the list of trusted hosts (_eg: using the `network` or `connected-networks` option_), can create an [**open relay**](https://en.wikipedia.org/wiki/Open_mail_relay). For instance [if IPv6 is enabled on the host machine, but not in Docker][github-issue-1405-comment].
+The `setup` command used below is to be [run inside the container][docs-usage].
+///
 
-1. If you're running a version of `docker-mailserver` earlier than v10.2, [you'll need to get `setup.sh`][docs-setup-script]. Otherwise you can substitute `./setup.sh <command>` with `docker exec mailserver setup <command>`.
+/// warning | Open Relays
 
-2. Pull the docker image: `docker pull docker.io/mailserver/docker-mailserver:latest`.
+Adding the docker network's gateway to the list of trusted hosts (_eg: using the `network` or `connected-networks` option_), can create an [**open relay**](https://en.wikipedia.org/wiki/Open_mail_relay). For instance [if IPv6 is enabled on the host machine, but not in Docker][github-issue-1405-comment].
+///
 
-3. Create the file `docker-compose.yml` with a content like this:
+1. Create the file `compose.yaml` with a content like this:
 
-    !!! example
+    /// example
 
-        ```yaml
-        services:
-          mailserver:
-            image: docker.io/mailserver/docker-mailserver:latest
-            container_name: mailserver
-            # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
-            hostname: mail.example.com
-            ports:
-              - "25:25"
-              - "587:587"
-              - "465:465"
-            volumes:
-              - ./docker-data/dms/mail-data/:/var/mail/
-              - ./docker-data/dms/mail-state/:/var/mail-state/
-              - ./docker-data/dms/mail-logs/:/var/log/mail/
-              - ./docker-data/dms/config/:/tmp/docker-mailserver/
-              - /etc/localtime:/etc/localtime:ro
-            environment:
-              - ENABLE_FAIL2BAN=1
-              # Using letsencrypt for SSL/TLS certificates
-              - SSL_TYPE=letsencrypt
-              # Allow sending emails from other docker containers
-              # Beware creating an Open Relay: https://docker-mailserver.github.io/docker-mailserver/edge/config/environment/#permit_docker
-              - PERMIT_DOCKER=network
-              # You may want to enable this: https://docker-mailserver.github.io/docker-mailserver/edge/config/environment/#spoof_protection
-              # See step 8 below, which demonstrates setup with enabled/disabled SPOOF_PROTECTION:
-              - SPOOF_PROTECTION=0
-            cap_add:
-              - NET_ADMIN # For Fail2Ban to work
-            restart: always
-        ```
+    ```yaml
+    services:
+      mailserver:
+        image: ghcr.io/docker-mailserver/docker-mailserver:latest
+        container_name: mailserver
+        ports:
+          - "25:25"
+          - "587:587"
+          - "465:465"
+        volumes:
+          - ./docker-data/dms/mail-data/:/var/mail/
+          - ./docker-data/dms/mail-state/:/var/mail-state/
+          - ./docker-data/dms/mail-logs/:/var/log/mail/
+          - ./docker-data/dms/config/:/tmp/docker-mailserver/
+          - /etc/localtime:/etc/localtime:ro
+        environment:
+          # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
+          - DMS_FQDN=mail.example.com
+          - DMS_ENABLE_FAIL2BAN=1
+          # Using letsencrypt for SSL/TLS certificates:
+          - DMS_SSL_TYPE=letsencrypt
+          # Allow sending emails from other docker containers:
+          # Beware creating an Open Relay: https://docker-mailserver.github.io/docker-mailserver/latest/config/environment/#dms_trusted_networks
+          - DMS_TRUSTED_NETWORKS=172.16.0.0/12
+        cap_add:
+          - NET_ADMIN # For Fail2Ban to work
+        restart: always
+    ```
+    ///
 
-    - The docs have a detailed page on [Environment Variables][docs-environment] for reference.
+    The docs have a detailed page on [Environment Variables][docs-environment] for reference.
 
-    !!! note "Firewalled ports"
+    /// details | Firewalled ports
+        type: tip
 
-        You may need to open ports `25`, `587` and `465` on the firewall. For example, with the firewall `ufw`, run:
+    If you have a firewall running, you may need to open ports `25`, `587` and `465`.
 
-        ```sh
-        ufw allow 25
-        ufw allow 587
-        ufw allow 465
-        ```
+    For example, with the firewall `ufw`, run:
 
-4. Configure your DNS service to use an MX record for the _hostname_ (eg: `mail`) you configured in the previous step and add the [SPF][docs-spf] TXT record.
-
-    If you manually manage the DNS zone file for the domain, it would look something like this:
-
-    ```txt
-    mail      IN  A   10.11.12.13
-
-    ; mail-server for example.com
-        3600  IN  MX  1  mail.example.com.
-
-    ; Add SPF record
-              IN TXT "v=spf1 mx ~all"
+    ```sh
+    ufw allow 25
+    ufw allow 587
+    ufw allow 465
     ```
 
-    Then don't forget to change the serial number and to restart the service.
+    **Caution:** This may [not be sound advice][github-issue-ufw].
+    ///
 
-5. [Generate DKIM keys][docs-dkim] for your domain via `./setup.sh config dkim`.
+2. Configure your DNS service to use an MX record for the _hostname_ (eg: `mail`) you configured in the previous step and add the [SPF][docs-spf] TXT record.
 
-    Copy the content of the file `docker-data/dms/config/opendkim/keys/example.com/mail.txt` and add it to your DNS records as a TXT like SPF was handled above.
+    /// tip | If you manually manage the DNS zone file for the domain
 
-    I use [bind9](https://github.com/docker-scripts/bind9) for managing my domains, so I just paste it on `example.com.db`:
+    It would look something like this:
+
+    ```txt
+    $ORIGIN example.com
+    @     IN  A      192.0.2.3
+    mail  IN  A      192.0.2.3
+
+    ; mail server for example.com
+    @     IN  MX  10 mail.example.com.
+
+    ; Add SPF record
+    @     IN  TXT    "v=spf1 mx -all"
+    ```
+
+    Then don't forget to change the `SOA` serial number, and to restart the service.
+    ///
+
+3. [Generate DKIM keys][docs-dkim] for your domain via `setup config dkim`.
+
+    Copy the content of the file `docker-data/dms/config/rspamd/dkim/example.com-mail.public.dns.txt` and add it to your DNS records as a TXT like SPF was handled above.
+
+    I use [bind9](https://github.com/docker-scripts-archived/bind9) for managing my domains, so I just paste it on `example.com.db`:
 
     ```txt
     mail._domainkey IN      TXT     ( "v=DKIM1; h=sha256; k=rsa; "
@@ -179,47 +182,38 @@ In this setup `docker-mailserver` is not intended to receive email externally, s
             "iqq3bD/BVlwKRp5gH6TEYEmx8EBJUuDxrJhkWRUk2VDl1fqhVBy8A9O7Ah+85nMrlOHIFsTaYo9o6+cDJ6t1i6G1gu+bZD0d3/3bqGLPBQV9LyEL1Rona5V7TJBGg099NQkTz1IwIDAQAB" )  ; ----- DKIM key mail for example.com
     ```
 
-6. Get an SSL certificate, [we have a guide for you here][docs-ssl] (_Let's Encrypt_ is a popular service to get free SSL certificates).
+4. Get an SSL certificate, [we have a guide for you here][docs-ssl] (_Let's Encrypt_ is a popular service to get free SSL certificates).
 
-7. Start `docker-mailserver` and check the terminal output for any errors: `docker-compose up`.
+5. Start DMS and check the terminal output for any errors: `docker compose up`.
 
-8. Create email accounts and aliases:
+6. Create an email account and aliases:
 
-    !!! example "With `SPOOF_PROTECTION=0`"
+    ```sh
+    setup email add submission@example.com passwd123
+    setup alias add admin@example.com external-account@gmail.com
+    setup alias add info@example.com external-account@gmail.com
+    setup email list
+    setup alias list
+    ```
 
-        ```sh
-        ./setup.sh email add admin@example.com passwd123
-        ./setup.sh email add info@example.com passwd123
-        ./setup.sh alias add admin@example.com external-account@gmail.com
-        ./setup.sh alias add info@example.com external-account@gmail.com
-        ./setup.sh email list
-        ./setup.sh alias list
-        ```
+    The aliases forward any email for these addresses to your third-party email address (`external-account@gmail.com`), where it is retrieved (_eg: via third-party web or mobile app_), instead of connecting directly to `docker-mailserver` with POP3 / IMAP.
 
-        Aliases make sure that any email that comes to these accounts is forwarded to your third-party email address (`external-account@gmail.com`), where they are retrieved (_eg: via third-party web or mobile app_), instead of connecting directly to `docker-mailserer` with POP3 / IMAP.
+    To also send mail from these addresses (_eg: with the "Send mail as" feature of Gmail_), log in with the account `submission@example.com`. By default, an account may only send from its own address and its aliases. Allow the other addresses in the config file [`postfix-senders.cf`][docs-additional-senders], otherwise DMS rejects the mail with `553 5.7.1 Sender address rejected: not owned by user`:
 
-    !!! example "With `SPOOF_PROTECTION=1`"
+    ```ini-extra title="docker-data/dms/config/postfix-senders.cf"
+    admin@example.com submission@example.com
+    info@example.com submission@example.com
+    ```
 
-        ```sh
-        ./setup.sh email add admin.gmail@example.com passwd123
-        ./setup.sh email add info.gmail@example.com passwd123
-        ./setup.sh alias add admin@example.com admin.gmail@example.com
-        ./setup.sh alias add info@example.com info.gmail@example.com
-        ./setup.sh alias add admin.gmail@example.com external-account@gmail.com
-        ./setup.sh alias add info.gmail@example.com external-account@gmail.com
-        ./setup.sh email list
-        ./setup.sh alias list
-        ```
+7. Send some test emails to these addresses and make other tests. Once everything is working well, stop the container with `ctrl+c` and start it again as a daemon: `docker compose up -d`.
 
-        This extra step is required to avoid the `553 5.7.1 Sender address rejected: not owned by user` error (_the accounts used for submitting mail to Gmail are `admin.gmail@example.com` and `info.gmail@example.com`_)
-
-9. Send some test emails to these addresses and make other tests. Once everything is working well, stop the container with `ctrl+c` and start it again as a daemon: `docker-compose up -d`.
-
+[docs-additional-senders]: ../../config/account-management/provisioner/file.md#additional-sender-addresses
 [docs-ports]: ../../config/security/understanding-the-ports.md
-[docs-setup-script]: ../../config/setup.sh.md
 [docs-environment]: ../../config/environment.md
-[docs-spf]: ../../config/best-practices/spf.md
-[docs-dkim]: ../../config/best-practices/dkim.md
+[docs-env::ssl-type]: ../../config/environment.md#dms_ssl_type
+[docs-spf]: ../../config/best-practices/dkim_dmarc_spf.md#spf
+[docs-dkim]: ../../config/best-practices/dkim_dmarc_spf.md#dkim
 [docs-ssl]: ../../config/security/ssl.md#lets-encrypt-recommended
-
+[docs-usage]: ../../usage.md#get-up-and-running
+[github-issue-ufw]: https://github.com/docker-mailserver/docker-mailserver/issues/3151
 [github-issue-1405-comment]: https://github.com/docker-mailserver/docker-mailserver/issues/1405#issuecomment-590106498

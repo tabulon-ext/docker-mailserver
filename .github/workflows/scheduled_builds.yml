@@ -1,31 +1,55 @@
-name: 'Deploy :edge on Schedule'
+---
+name: Deploy :edge on Schedule
 
-on:
+on: # yamllint disable-line rule:truthy
+  workflow_dispatch:
   schedule:
     - cron: 0 0 * * 5
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build-images:
-    name: 'Build Images'
-    uses: docker-mailserver/docker-mailserver/.github/workflows/generic_build.yml@master
+  build-image-amd64:
+    name: Build AMD64 Image
+    uses: ./.github/workflows/generic_build.yml
     with:
-      platforms: linux/amd64,linux/arm64
+      # Ignore cached layers so Debian package updates are included. The fresh layers are still exported
+      # to the default cache scope, which `publish-images` and later builds read from.
+      no-cache: true
+
+  build-image-arm64:
+    name: Build ARM64 Image
+    uses: ./.github/workflows/generic_build.yml
+    with:
+      platforms: linux/arm64
+      runner: ubuntu-24.04-arm
+      no-cache: true
+
+  run-tests:
+    name: Test AMD64 Image
+    needs: build-image-amd64
+    uses: ./.github/workflows/generic_test.yml
 
   scan-image:
-    name: 'Scan Image for Vulnerabilities'
-    needs: build-images
-    uses: docker-mailserver/docker-mailserver/.github/workflows/generic_vulnerability-scan.yml@master
-    with:
-      cache-key: ${{ needs.build-images.outputs.build-cache-key }}
+    name: Scan Image for Vulnerabilities
+    needs: build-image-amd64
+    uses: ./.github/workflows/generic_vulnerability-scan.yml
+    permissions:
+      contents: read
+      security-events: write # Upload the vulnerability report as SARIF.
 
   publish-images:
-    name: 'Publish Images'
-    needs: build-images
-    uses: docker-mailserver/docker-mailserver/.github/workflows/generic_publish.yml@master
-    with:
-      cache-key: ${{ needs.build-images.outputs.build-cache-key }}
-    secrets: inherit
+    name: Publish Images
+    needs: [build-image-amd64, build-image-arm64, run-tests]
+    uses: ./.github/workflows/generic_publish.yml
+    permissions:
+      contents: read
+      packages: write # Publish the image to GHCR.
+      id-token: write # Sign the build provenance attestations.
+      attestations: write # Store the build provenance attestations.
+    secrets:
+      DOCKER_REPOSITORY: ${{ secrets.DOCKER_REPOSITORY }}
+      GHCR_REPOSITORY: ${{ secrets.GHCR_REPOSITORY }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}

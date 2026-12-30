@@ -1,0 +1,45 @@
+---
+services:
+  mailserver:
+    image: ghcr.io/docker-mailserver/docker-mailserver:latest
+    container_name: mailserver
+    environment:
+      # Provide the FQDN of your mail server here (Your DNS MX record should point to this value)
+      - DMS_FQDN=mail.example.com
+      # Required: choose how to provide a certificate, DMS does not start with an empty value
+      # > https://docker-mailserver.github.io/docker-mailserver/latest/config/security/ssl/
+      - DMS_SSL_TYPE=
+      # Add other variables only if you want to change their default:
+      # > https://docker-mailserver.github.io/docker-mailserver/latest/config/environment/
+    # > https://docker-mailserver.github.io/docker-mailserver/latest/config/security/understanding-the-ports/
+    # ! Quote the mapping when using the short `<HOST>:<CONTAINER>`
+    #   syntax to avoid conflicts with YAML base-60 float
+    ports:
+      # ESMTP with explicit TLS (STARTTLS), Authentication is DISABLED
+      - target: 25
+        published: 25
+      # IMAP4 with explicit TLS (STARTTLS)
+      - target: 143
+        published: 143
+      # ESMTP with implicit TLS
+      - target: 465
+        published: 465
+      # ESMTP with explicit TLS (STARTTLS)
+      - target: 587
+        published: 587
+      # IMAP4 with implicit TLS
+      - target: 993
+        published: 993
+    volumes:
+      - ./docker-data/dms/mail-data/:/var/mail/
+      - ./docker-data/dms/mail-state/:/var/mail-state/
+      - ./docker-data/dms/mail-logs/:/var/log/mail/
+      - ./docker-data/dms/config/:/tmp/docker-mailserver/
+      - /etc/localtime:/etc/localtime:ro
+    restart: always
+    stop_grace_period: 1m
+    # Add NET_ADMIN when using `DMS_ENABLE_FAIL2BAN=1`
+    cap_add: []
+    healthcheck:
+      test: dms-healthcheck
+      start_period: 30s

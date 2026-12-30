@@ -1,0 +1,17 @@
+use strict;
+
+# Override options set in earlier files, use 50-user to override these
+
+# With `DMS_ENABLE_SPAMASSASSIN=1`, both are adjusted to `DMS_SPAMASSASSIN_SPAM_TO_INBOX` during startup
+$final_spam_destiny       = D_BOUNCE;
+$final_bad_header_destiny = D_PASS;
+
+# Defer mail that could not be scanned for viruses (e.g. while the ClamAV database is downloaded),
+# instead of delivering it. Without ClamAV, this has no effect.
+$virus_scanners_failure_is_fatal = 1;
+
+# Higher log level to get expected messages at startup
+$log_level = 2;
+
+#------------ Do not modify anything below this line -------------
+1;  # ensure a defined return

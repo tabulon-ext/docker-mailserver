@@ -1,46 +1,52 @@
-name: "Handle Stale Issues & Pull Requests"
+---
+name: Handle Stale Issues & Pull Requests
 
-on:
+on: # yamllint disable-line rule:truthy
   schedule:
-    - cron: "0 1 * * *"
+    - cron: 0 1 * * *
 
-permissions:
-  contents: read
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions: {}
 
 jobs:
   stale:
+    name: Handle Stale Issues and Pull Requests
     permissions:
-      issues: write
-      pull-requests: write
-    runs-on: ubuntu-22.04
+      actions: write # Delete the action's cached state.
+      issues: write # Label, comment on, and close stale issues.
+      pull-requests: write # Label, comment on, and close stale PRs.
+    runs-on: ubuntu-24.04
     steps:
       - name: Close stale issues
-        uses: actions/stale@v7
+        uses: actions/stale@v11
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           days-before-stale: 20
           days-before-close: 10
 
-          exempt-issue-labels: stale-bot/ignore
-          stale-issue-label: meta/stale
+          exempt-issue-labels: meta::stale/ignore
+          stale-issue-label: meta::stale
           stale-issue-message: |
             This issue has become stale because it has been open for 20 days without activity.
             This issue will be closed in 10 days automatically unless:
 
-            - a maintainer removes the `meta/stale` label or adds the `stale-bot/ignore` label
+            - a maintainer removes the `meta::stale` label or adds the `meta::stale/ignore` label
             - new activity occurs, such as a new comment
-          close-issue-label: "meta/closed due to age or inactivity"
+          close-issue-label: meta/closed due to age or inactivity
           close-issue-message: >
             This issue was closed due to inactivity.
 
-          exempt-pr-labels: stale-bot/ignore
-          stale-pr-label: meta/stale
+          exempt-pr-labels: meta::stale/ignore
+          stale-pr-label: meta::stale
           stale-pr-message: |
             This pull request has become stale because it has been open for 20 days without activity.
             This pull request will be closed in 10 days automatically unless:
 
-            - a maintainer removes the `meta/stale` label or adds the `stale-bot/ignore` label
+            - a maintainer removes the `meta::stale` label or adds the `meta::stale/ignore` label
             - new activity occurs, such as a new comment
-          close-pr-label: "meta/closed due to age or inactivity"
+          close-pr-label: meta/closed due to age or inactivity
           close-pr-message: >
             This PR was closed due to inactivity.

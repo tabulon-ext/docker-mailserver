@@ -1,0 +1,86 @@
+#!/bin/bash
+
+# shellcheck source=../lib/dms/helpers/index.sh
+source /usr/local/lib/dms/helpers/index.sh
+
+COMMAND=${1:-}
+DIRECTION=${2:-}
+DIRECTION=${DIRECTION,,} # make lowercase
+USER=${3:-}
+
+function __usage { _log 'info' "Usage: ${0} <add|del|list> <send|receive> [<email@domain.com>]" ; }
+
+if [[ ${DIRECTION} =~ ^(send|receive)$ ]]; then
+  DATABASE="/tmp/docker-mailserver/postfix-${DIRECTION}-access.cf"
+else
+  __usage
+  _exit_with_error "Unknown or missing second parameter '${DIRECTION}' - specify 'send' or 'receive'"
+fi
+
+if [[ -z ${USER} ]] && [[ ${COMMAND} != list ]]; then
+  read -r -p 'Provide a username: ' USER
+  [[ -z ${USER} ]] && _exit_with_error 'User must not be empty'
+fi
+
+# The whole address has to match, regardless of case (like the lookups of Postfix):
+[[ -n ${USER} ]] && ENTRY_LOOKUP="^$(_escape_for_sed "${USER}")[[:space:]]"
+
+# A running `smtpd` process only reads the `texthash:` table once, so it needs a reload to apply changes.
+function _reload_postfix_if_running() {
+  if postfix status &>/dev/null; then
+    _reload_postfix
+  fi
+}
+
+case "${COMMAND}" in
+
+  ( 'add' )
+    _create_lock
+    if grep -q -s -i -E "${ENTRY_LOOKUP}" "${DATABASE}"; then
+      _exit_with_error "User '${USER}' already denied to ${DIRECTION} mails"
+    fi
+
+    # Without a final newline, the new entry would become part of the last line:
+    [[ -s ${DATABASE} ]] && _append_final_newline_if_missing "${DATABASE}"
+    echo -e "${USER} \t\t REJECT" >>"${DATABASE}"
+
+    if [[ ${DIRECTION} == 'send' ]]; then
+      CHECK='check_sender_access'
+      # The same parameter that `_setup_postfix_late` prepends to at startup, it applies to ports 25, 587 and 465.
+      POSTFIX_OPTION='dms_smtpd_sender_restrictions'
+    else
+      CHECK='check_recipient_access'
+      POSTFIX_OPTION='smtpd_recipient_restrictions'
+    fi
+
+    # only adjust Postfix's `main.cf` if we haven't adjusted it before
+    STRING_TO_BE_ADDED="${CHECK} texthash:/tmp/docker-mailserver/postfix-${DIRECTION}-access.cf"
+    if ! grep -q "${STRING_TO_BE_ADDED}" /etc/postfix/main.cf; then
+      sedfile --strict -i -E "s|^(${POSTFIX_OPTION} =)(.*)|\1 ${STRING_TO_BE_ADDED},\2|" /etc/postfix/main.cf \
+        || _exit_with_error "Failed to add the restriction to '${POSTFIX_OPTION}' in Postfix's main.cf"
+    fi
+
+    _reload_postfix_if_running
+    ;;
+
+  ( 'del' )
+    _create_lock
+    if ! grep -q -s -i -E "${ENTRY_LOOKUP}" "${DATABASE}"; then
+      _exit_with_error "User '${USER}' not found"
+    fi
+
+    sedfile --strict -i -E "/${ENTRY_LOOKUP}/Id" "${DATABASE}" \
+      || _exit_with_error "Failed to remove '${USER}' from '${DATABASE}'"
+    _reload_postfix_if_running
+    ;;
+
+  ( 'list' )
+    grep "REJECT" "${DATABASE}" 2>/dev/null || _log 'info' "Everyone is allowed to ${DIRECTION} mails"
+    ;;
+
+  ( * )
+    __usage
+    _exit_with_error "Unknown or missing command '${COMMAND}' - specify 'add', 'del' or 'list'"
+    ;;
+
+esac

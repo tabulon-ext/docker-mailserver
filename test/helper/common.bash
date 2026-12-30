@@ -2,7 +2,8 @@
 
 # ? ABOUT: Functions defined here aid with common functionality during tests.
 
-# ! ATTENTION: Functions prefixed with `__` are intended for internal use within this file only, not in tests.
+# ! ATTENTION: Functions prefixed with `__` are intended for internal use
+#   within this file only, not in tests.
 
 # ! -------------------------------------------------------------------
 # ? >> Miscellaneous initialization functionality
@@ -15,9 +16,11 @@
 #
 # This function is internal and should not be used in tests.
 function __load_bats_helper() {
-  load "${REPOSITORY_ROOT}/test/test_helper/bats-support/load"
-  load "${REPOSITORY_ROOT}/test/test_helper/bats-assert/load"
+  # `bats-assert` requires `bats-support`, without it failed assertions do not show their output:
+  load "${REPOSITORY_ROOT}/test/helper/bats-support/load"
+  load "${REPOSITORY_ROOT}/test/helper/bats-assert/load"
   load "${REPOSITORY_ROOT}/test/helper/sending"
+  load "${REPOSITORY_ROOT}/test/helper/log_and_filtering"
 }
 
 __load_bats_helper
@@ -52,12 +55,10 @@ __load_bats_helper
 #
 # This function is internal and should not be used in tests.
 function __handle_container_name() {
-  if [[ -n ${1:-} ]] && [[ ${1:-} =~ ^dms-test_ ]]
-  then
+  if [[ -n ${1:-} ]] && [[ ${1:-} =~ ^dms-test_ ]]; then
     printf '%s' "${1}"
     return 0
-  elif [[ -n ${CONTAINER_NAME+set} ]]
-  then
+  elif [[ -n ${CONTAINER_NAME:-} ]]; then
     printf '%s' "${CONTAINER_NAME}"
     return 0
   else
@@ -169,8 +170,7 @@ function _repeat_in_container_until_success_or_timeout() {
 function _repeat_until_success_or_timeout() {
   local FATAL_FAILURE_TEST_COMMAND
 
-  if [[ "${1:-}" == "--fatal-test" ]]
-  then
+  if [[ "${1:-}" == "--fatal-test" ]]; then
     FATAL_FAILURE_TEST_COMMAND="${2:?Provided --fatal-test but no command}"
     shift 2
   fi
@@ -178,26 +178,22 @@ function _repeat_until_success_or_timeout() {
   local TIMEOUT=${1:?Timeout duration must be provided}
   shift 1
 
-  if ! [[ "${TIMEOUT}" =~ ^[0-9]+$ ]]
-  then
+  if ! [[ "${TIMEOUT}" =~ ^[0-9]+$ ]]; then
     echo "First parameter for timeout must be an integer, received \"${TIMEOUT}\""
     return 1
   fi
 
   local STARTTIME=${SECONDS}
 
-  until "${@}"
-  do
-    if [[ -n ${FATAL_FAILURE_TEST_COMMAND} ]] && ! eval "${FATAL_FAILURE_TEST_COMMAND}"
-    then
+  until "${@}"; do
+    if [[ -n ${FATAL_FAILURE_TEST_COMMAND} ]] && ! eval "${FATAL_FAILURE_TEST_COMMAND}"; then
       echo "\`${FATAL_FAILURE_TEST_COMMAND}\` failed, early aborting repeat_until_success of \`${*}\`" >&2
       return 1
     fi
 
     sleep 1
 
-    if [[ $(( SECONDS - STARTTIME )) -gt ${TIMEOUT} ]]
-    then
+    if [[ $(( SECONDS - STARTTIME )) -gt ${TIMEOUT} ]]; then
       echo "Timed out on command: ${*}" >&2
       return 1
     fi
@@ -213,8 +209,7 @@ function _run_until_success_or_timeout() {
   local TIMEOUT=${1:?Timeout duration must be provided}
   shift 1
 
-  if [[ ! ${TIMEOUT} =~ ^[0-9]+$ ]]
-  then
+  if [[ ! ${TIMEOUT} =~ ^[0-9]+$ ]]; then
     echo "First parameter for timeout must be an integer, received \"${TIMEOUT}\""
     return 1
   fi
@@ -222,12 +217,10 @@ function _run_until_success_or_timeout() {
   local STARTTIME=${SECONDS}
 
   # shellcheck disable=SC2154
-  until run "${@}" && [[ ${status} -eq 0 ]]
-  do
+  until run "${@}" && [[ ${status} -eq 0 ]]; do
     sleep 1
 
-    if (( SECONDS - STARTTIME > TIMEOUT ))
-    then
+    if (( SECONDS - STARTTIME > TIMEOUT )); then
       echo "Timed out on command: ${*}" >&2
       return 1
     fi
@@ -237,7 +230,6 @@ function _run_until_success_or_timeout() {
 # ? << Functions about executing commands with timeouts
 # ! -------------------------------------------------------------------
 # ? >> Functions to wait until a condition is met
-
 
 # Wait until a port is ready.
 #
@@ -268,10 +260,8 @@ function _wait_for_smtp_port_in_container_to_respond() {
   local CONTAINER_NAME=$(__handle_container_name "${1:-}")
 
   local COUNT=0
-  until [[ $(_exec_in_container timeout 10 /bin/bash -c 'echo QUIT | nc localhost 25') == *'221 2.0.0 Bye'* ]]
-  do
-    if [[ ${COUNT} -eq 20 ]]
-    then
+  until [[ $(_exec_in_container timeout 10 /bin/bash -c 'echo QUIT | nc localhost 25') == *'221 2.0.0 Bye'* ]]; do
+    if [[ ${COUNT} -eq 20 ]]; then
       echo "Unable to receive a valid response from 'nc localhost 25' within 20 seconds"
       return 1
     fi
@@ -279,6 +269,14 @@ function _wait_for_smtp_port_in_container_to_respond() {
     sleep 1
     (( COUNT += 1 ))
   done
+}
+
+# Wait for RSPAMD port (11332) to become ready.
+#
+# @param ${1} = name of the container [OPTIONAL]
+function _wait_for_rspamd_port_in_container() {
+  local CONTAINER_NAME=$(__handle_container_name "${1:-}")
+  _wait_for_tcp_port_in_container 11332
 }
 
 # Checks whether a service is running inside a container (${1}).
@@ -326,6 +324,7 @@ function _wait_until_account_maildir_exists() {
 }
 
 # Wait until the mail queue is empty inside a container (${1}).
+# If this times out, the queue is printed. It shows why Postfix could not deliver the mail.
 #
 # @param ${1} = container name [OPTIONAL]
 function _wait_for_empty_mail_queue_in_container() {
@@ -336,7 +335,10 @@ function _wait_for_empty_mail_queue_in_container() {
   _repeat_in_container_until_success_or_timeout \
     "${TIMEOUT}" \
     "${CONTAINER_NAME}" \
-    /bin/bash -c '[[ $(mailq) == "Mail queue is empty" ]]'
+    /bin/bash -c '[[ $(mailq) == "Mail queue is empty" ]]' && return 0
+
+  _exec_in_container mailq >&2
+  return 1
 }
 
 
@@ -344,7 +346,7 @@ function _wait_for_empty_mail_queue_in_container() {
 # ! -------------------------------------------------------------------
 # ? >> Miscellaneous helper functions
 
-# Adds a mail account and waits for the associated files to be created.
+# Adds a mail account and waits until the change event is handled and Dovecot knows the account.
 #
 # @param ${1} = mail account name
 # @param ${2} = password [OPTIONAL]
@@ -361,15 +363,11 @@ function _add_mail_account_then_wait_until_ready() {
   assert_success
 
   _wait_until_account_maildir_exists "${MAIL_ACCOUNT}"
-}
 
-# Assert that the number of lines output by a previous command matches the given
-# amount (${1}). `lines` is a special BATS variable updated via `run`.
-#
-# @param ${1} = number of lines that the output should have
-function _should_output_number_of_lines() {
-  # shellcheck disable=SC2154
-  assert_equal "${#lines[@]}" "${1:?Number of lines not provided}"
+  # The maildir is created before the change event ends with `dovecot reload`, during which `doveadm` can fail:
+  _repeat_in_container_until_success_or_timeout 60 "${CONTAINER_NAME}" \
+    /bin/bash -c '[[ ! -e /tmp/docker-mailserver/check-for-changes.sh.lock ]]'
+  _repeat_in_container_until_success_or_timeout 60 "${CONTAINER_NAME}" doveadm user "${MAIL_ACCOUNT}"
 }
 
 # Reloads the postfix service.
@@ -384,13 +382,13 @@ function _reload_postfix() {
   _exec_in_container postfix reload
 }
 
-
 # Get the IP of the container (${1}).
+# This uses the "bridge" network IPAddress and doesn't consider other docker networks.
 #
 # @param ${1} = container name [OPTIONAL]
 function _get_container_ip() {
   local TARGET_CONTAINER_NAME=$(__handle_container_name "${1:-}")
-  docker inspect --format '{{ .NetworkSettings.IPAddress }}' "${TARGET_CONTAINER_NAME}"
+  docker inspect --format '{{ .NetworkSettings.Networks.bridge.IPAddress }}' "${TARGET_CONTAINER_NAME}"
 }
 
 # Check if a container is running.
@@ -405,8 +403,7 @@ function _container_is_running() {
 #
 # @param ${1} = directory
 # @param ${2} = number of files that should be in ${1}
-function _count_files_in_directory_in_container()
-{
+function _count_files_in_directory_in_container() {
   local DIRECTORY=${1:?No directory provided}
   local NUMBER_OF_LINES=${2:?No line count provided}
 
@@ -426,57 +423,158 @@ function _should_have_content_in_directory() {
   assert_success
 }
 
-# Filters a service's logs (under `/var/log/supervisor/<SERVICE>.log`) given
-# a specific string.
+# A simple wrapper for netcat (`nc`).
+# Useful to perform a low-level automation of a "raw" protocol transaction.
 #
-# @param ${1} = service name
-# @param ${2} = string to filter by
-# @param ${3} = container name [OPTIONAL]
-#
-# ## Attention
-#
-# The string given to this function is interpreted by `grep -E`, i.e.
-# as a regular expression. In case you use characters that are special
-# in regular expressions, you need to escape them!
-function _filter_service_log() {
-  local SERVICE=${1:?Service name must be provided}
-  local STRING=${2:?String to match must be provided}
-  local CONTAINER_NAME=$(__handle_container_name "${3:-}")
+# @param ${1} = the file that is given to `nc`, relative to `test/fixtures/` (see `transactions/`)
+# @param ${2} = custom parameters for `nc` [OPTIONAL] (default: `0.0.0.0 25`)
+function _send_raw_transaction() {
+  [[ -v CONTAINER_NAME ]] || return 1
 
-  _run_in_container grep -E "${STRING}" "/var/log/supervisor/${SERVICE}.log"
+  local FILE=${1:?Must provide name of template file}
+  local NC_PARAMETERS=${2:-0.0.0.0 25}
+  #shift 1
+  #local NC_PARAMETERS=${*:-0.0.0.0 25}
+
+  _run_in_container_bash "nc ${NC_PARAMETERS} < /tmp/docker-mailserver-test/${FILE}"
 }
 
-# Like `_filter_service_log` but asserts that the string was found.
+# Workaround:
+# Since Postfix 3.9, strict SMTP protocol synchronization is enforced via:
+# https://www.postfix.org/postconf.5.html#smtpd_forbid_unauth_pipelining
+# - Compliant SMTP clients must wait their turn to speak (the server speaks first),
+#   otherwise an error is returned: `554 5.5.0 Error: SMTP protocol synchronization`
+# - Errors would also be logged, such as:
+#   `postfix/submissions/smtpd[...]: improper command pipelining after CONNECT`
 #
-# @param ${1} = service name
-# @param ${2} = string to filter by
-# @param ${3} = container name [OPTIONAL]
+# Our test suite relies upon `swaks` (which respects turn order) for SMTP deliveries to Postfix,
+# however `swaks` lacks support for DSN `NOTIFY` in the `RCPT TO` command.
 #
-# ## Attention
-#
-# The string given to this function is interpreted by `grep -E`, i.e.
-# as a regular expression. In case you use characters that are special
-# in regular expressions, you need to escape them!
-function _service_log_should_contain_string() {
-  local SERVICE=${1:?Service name must be provided}
-  local STRING=${2:?String to match must be provided}
-  local CONTAINER_NAME=$(__handle_container_name "${3:-}")
+# As a workaround a raw SMTP transaction is sent line by line from `bash`, which waits for the reply to each command.
+# A fixed delay between the commands is not enough: when the server needs longer to reply, it rejects the client.
 
-  _filter_service_log "${SERVICE}" "${STRING}"
+# Like {@link _send_raw_transaction} but waits for the reply to each command to respect the SMTP protocol.
+#
+# @param ${1} = the file with the transaction, relative to `test/fixtures/` (see `transactions/`)
+# @param ${2} = host and port of the server, separated by a space [OPTIONAL] (default: 0.0.0.0 25)
+function _send_raw_transaction_smtp() {
+  [[ -v CONTAINER_NAME ]] || return 1
+
+  local FILE=${1:?Must provide name of template file}
+  local SERVER=${2:-0.0.0.0 25}
+
+  _run_in_container_bash "
+    function receive_reply() {
+      while IFS= read -r -t ${TEST_TIMEOUT_IN_SECONDS} -u 3 REPLY; do
+        echo \"\${REPLY}\"
+        # All lines of a reply except the last one have a hyphen after the status code:
+        [[ \${REPLY} == [0-9][0-9][0-9]-* ]] || return 0
+      done
+      return 1
+    }
+
+    exec 3<>'/dev/tcp/${SERVER/ //}'
+    receive_reply || exit 1
+
+    while IFS= read -r LINE; do
+      printf '%s\\r\\n' \"\${LINE}\" >&3
+      # After the reply 354 (to DATA), the next reply follows the line with the single dot:
+      [[ \${REPLY} == 354* && \${LINE} != . ]] && continue
+      receive_reply || exit 1
+    done < '/tmp/docker-mailserver-test/${FILE}'
+  "
+}
+
+# A simple wrapper for a test that checks whether a file exists.
+#
+# @param ${1} = the path to the file inside the container
+function _file_exists_in_container() {
+  _run_in_container_bash "[[ -f ${1} ]]"
   assert_success
 }
 
-# Filters the mail log for lines that belong to a certain email identified
-# by its ID. You can obtain the ID of an email you want to send by using
-# `_send_email_and_get_id`.
+# A simple wrapper for a test that checks whether a file does not exist.
 #
-# @param ${1} = email ID
-# @param ${2} = container name [OPTIONAL]
-function _print_mail_log_for_id() {
-  local MAIL_ID=${1:?Mail ID must be provided}
-  local CONTAINER_NAME=$(__handle_container_name "${2:-}")
+# @param ${1} = the path to the file (that should not exists) inside the container
+function _file_does_not_exist_in_container() {
+  _run_in_container_bash "[[ -f ${1} ]]"
+  assert_failure
+}
 
-  _run_in_container grep -F "${MAIL_ID}" /var/log/mail.log
+# Kills a process that is managed by supervisord, and verifies that supervisord starts it again.
+#
+# @param ${1} = name of the process, as matched by `pgrep --full`
+function _should_restart_when_killed() {
+  local PROCESS=${1}
+  local MIN_PROCESS_AGE=4
+
+  # Wait until process has been running for at least MIN_PROCESS_AGE:
+  # (this allows us to more confidently check the process was restarted)
+  _run_until_success_or_timeout 30 _check_if_process_is_running "${PROCESS}" "${MIN_PROCESS_AGE}"
+  # NOTE: refute_output will not have any output to compare against if a `run` failure is caused by a timeout
+  assert_success
+  assert_output --partial "${PROCESS}"
+
+  # Should kill the process successfully:
+  # (which should then get restarted by supervisord)
+  # NOTE: The process name from `pkill --echo` does not always match the equivalent process name from `pgrep --list-full`.
+  # The oldest process returned (if multiple) should be the top-level process launched by supervisord,
+  # the PID will verify the target process was killed correctly:
+  local PID=$(_exec_in_container pgrep --full --oldest "${PROCESS}")
+  _run_in_container pkill --echo --full "${PROCESS}"
+  assert_output --partial "killed (pid ${PID})"
+  assert_success
+
+  # Wait until original process is not running:
+  # (Ignore restarted process by filtering with MIN_PROCESS_AGE, --fatal-test with `false` stops polling on error):
+  run _repeat_until_success_or_timeout --fatal-test "_check_if_process_is_running ${PROCESS} ${MIN_PROCESS_AGE}" 30 false
+  assert_output --partial "'${PROCESS}' is not running"
+  assert_failure
+
+  # Should be running:
+  # (poll as some processes a slower to restart, such as those run by wrapper scripts adding delay via sleep)
+  _run_until_success_or_timeout 30 _check_if_process_is_running "${PROCESS}"
+  assert_success
+  assert_output --partial "${PROCESS}"
+}
+
+# Prints the oldest matching process, or fails if there is none.
+#
+# @param ${1} = name of the process, as matched by `pgrep --full`
+# @param ${2} = minimum age of the process in seconds [OPTIONAL]
+#
+# NOTE: CONTAINER_NAME is implicit; it should have been set prior to calling.
+function _check_if_process_is_running() {
+  local PROCESS=${1}
+  local MIN_SECS_RUNNING
+  [[ -n ${2:-} ]] && MIN_SECS_RUNNING=('--older' "${2}")
+
+  # `--list-full` provides information for matching against (full process path)
+  # `--full` allows matching the process against the full path (required if a process is not the exec command, such as started by python3 command without a shebang)
+  # `--oldest` should select the parent process when there are multiple results, typically the command defined in `dms-services.conf`
+  local IS_RUNNING=$(_exec_in_container pgrep --full --list-full "${MIN_SECS_RUNNING[@]}" --oldest "${PROCESS}")
+
+  # When no matches are found, nothing is returned. Provide something we can assert on (helpful for debugging):
+  if [[ ! ${IS_RUNNING} =~ ${PROCESS} ]]; then
+    echo "'${PROCESS}' is not running"
+    return 1
+  fi
+
+  # Original output (if any) for assertions
+  echo "${IS_RUNNING}"
+}
+
+# The process manager (supervisord) should perform a graceful shutdown:
+# NOTE: Time limit should never be below these configured values:
+# - dms-services.conf:stopwaitsecs
+# - compose.yaml:stop_grace_period
+function _should_stop_cleanly() {
+  run docker stop -t 60 "${CONTAINER_NAME}"
+  assert_success
+
+  # Running `docker rm -f` too soon after `docker stop` can result in failure during teardown with:
+  # "Error response from daemon: removal of container "${CONTAINER_NAME}" is already in progress"
+  sleep 1
 }
 
 # ? << Miscellaneous helper functions
